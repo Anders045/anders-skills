@@ -15,8 +15,13 @@ _GITLAB_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
 def read_manifest(content: bytes, root: Path) -> tuple[str, list[dict]]:
+    directory, _, repositories = read_inventory(content, root)
+    return directory, repositories
+
+
+def read_inventory(content: bytes, root: Path) -> tuple[str, str | None, list[dict]]:
     if content == EMPTY_MANIFEST:
-        return DEFAULT_SOURCE_ROOT, []
+        return DEFAULT_SOURCE_ROOT, None, []
     try:
         import yaml
     except ImportError as exc:
@@ -81,9 +86,9 @@ def read_manifest(content: bytes, root: Path) -> tuple[str, list[dict]]:
             value = repo.get(field)
             if field not in repo:
                 raise ValueError(f"repos.yaml {project} requires {field}")
-            if field == "test_branch" and value is None:
+            if value is None:
                 continue
             if (not isinstance(value, str) or not value or value.startswith(("-", "refs/"))
                 or home_git(root, "check-ref-format", "refs/heads/" + value).returncode):
                 raise ValueError(f"repos.yaml {project} requires a confirmed {field}")
-    return source_root, data["repositories"]
+    return source_root, base_url, data["repositories"]

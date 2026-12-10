@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""Preview and maintain original business clones in an ADS Home Repo."""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RULERS_DIR = {{RULERS_DIR_LITERAL}}
+sys.path[:0] = [str(ROOT / RULERS_DIR / "scripts"), str(ROOT / ".agents/skills/ads-start/scripts")]
+
+from home_manifest import read_inventory
+from rulers_lib.initialization_home import (
+    GIT_LOCATION_VARS, checked_home_path, home_git, home_identity, home_index, home_paths_overlap,
+    validate_home_paths,
+)
+from rulers_lib.module_contracts import content_hash, identity, json_bytes
+from rulers_lib.paths import resolve_layout
+from rulers_lib.transactions import atomic_replace_bytes, maintenance_lock
+
+
+STATE = ".ads-home-repo/cache/home-repos.json"
+ACTIONS = ("clone", "archive", "switch")
+GIT_OPERATIONS = (
+    "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+    "rebase-apply", "rebase-merge", "sequencer", "BISECT_START",
+)
+
+
+@dataclass(frozen=True)
+class Repository:
+    project: str
+    url: str | None
+    main: str | None
+    test: str | None
+
+
+def repositories(root, content):
+    source, base, entries = read_inventory(content, root)
+    return {
+        f"{source}/{row['path']}": Repository(
+            row["path"], f"{base.rstrip('/')}/{row['path']}.git" if base else None,
+            row["main_branch"], row["test_branch"],
+        )
+        for row in entries
+    }
+
+
+def manifest_bytes(root):
+    return checked_home_path(root, "repos.yaml", required=True).read_bytes()
+
+
+def owned_entry(repo):
+    return {"project": repo.project, "url": repo.url}
+
+
+def safe_directory(value):
+    return (
+        isinstance(value, str) and Path(value).as_posix() == value
+        and not Path(value).is_absolute() and len(Path(value).parts) >= 3
+        and all(part.casefold() not in {"..", ".git"} for part in Path(value).parts)
+        and "\\" not in value and not any(ord(character) < 32 for character in value)
+    )
+
+
+@contextmanager
+def without_git_transport():
+    # Older Git versions do not honor GIT_NO_LAZY_FETCH on incomplete objects.
+    previous = os.environ.get("GIT_ALLOW_PROTOCOL")
+    os.environ["GIT_ALLOW_PROTOCOL"] = ""
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("GIT_ALLOW_PROTOCOL", None)
+        else:
+            os.environ["GIT_ALLOW_PROTOCOL"] = previous
+
+
+@without_git_transport()
+def read_state(root):
+    path = state_path(root)
+    if not path.exists():
+        baseline = home_git(root, "show", "HEAD:repos.yaml", text=False)
+        owned = {} if baseline.returncode else {
+            directory: owned_entry(repo) for directory, repo in repositories(root, baseline.stdout).items()
+        }
+        return {"owned": owned, "retired": []}
+    state = json.loads(path.read_bytes())
+    if not isinstance(state, dict) or set(state) != {"owned", "retired"}:
+        raise ValueError(f"Invalid Home repositories state at {path}")
+    if not isinstance(state["owned"], dict) or not isinstance(state["retired"], list):
+        raise ValueError(f"Invalid Home repositories state at {path}")
+    for directory, entry in state["owned"].items():
+        if (not safe_directory(directory) or not isinstance(entry, dict) or set(entry) != {"project", "url"}
+                or not isinstance(entry["project"], str) or "/" not in entry["project"]
+                or not directory.endswith("/" + entry["project"])
+                or (entry["url"] is not None and not isinstance(entry["url"], str))):
+            raise ValueError(f"Invalid repository entry in {path}")
+    if not all(safe_directory(directory) for directory in state["retired"]):
+        raise ValueError(f"Invalid retired paths in {path}")
+    return state
+
+
+def state_path(root):
+    path = checked_home_path(root, STATE)
+    for parent in path.parents:
+        if parent == root:
+            break
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"同步记录目录不可用：{parent.relative_to(root)}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"同步记录需要是普通文件：{STATE}")
+    return path
+
+
+def save_state(root, state):
+    path = state_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_replace_bytes(checked_home_path(root, STATE), json_bytes(state))
+
+
+def source_path(root, directory):
+    path = checked_home_path(root, directory)
+    if path != root / directory:
+        raise ValueError("仓库路径经过重定向")
+    return path
+
+
+def git_output(path, *args, text=True, stdin_data=None):
+    result = home_git(path, *args, text=text, stdin_data=stdin_data)
+    if result.returncode:
+        raise ValueError(f"git {args[0]} 检查失败")
+    return result.stdout
+
+
+def git_value(path, *args):
+    return git_output(path, *args).removesuffix("\n")
+
+
+def original_clone(path):
+    marker = path / ".git"
+    if marker.is_symlink() or not marker.is_dir():
+        raise ValueError("需要可用的原始独立克隆")
+    return home_identity(path)
+
+
+def ref_oid(path, ref):
+    result = home_git(path, "show-ref", "--verify", "--hash", ref)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def effective_url(path, declared):
+    url = git_value(path, "ls-remote", "--get-url", declared)
+    if not url or not url.isprintable():
+        raise ValueError("Git 的实际远端地址无效")
+    scp_address = "://" not in url and re.fullmatch(r"(?:[\w.-]+@)?(?:[\w.-]+|\[[0-9A-Fa-f:]+\]):[^:]+", url)
+    if Path(url).is_absolute() or scp_address:
+        return url
+    parsed = urlsplit(url)
+    if (parsed.scheme not in {"file", "http", "https", "ssh"}
+            or not (parsed.hostname or parsed.scheme == "file" and parsed.path.startswith("/"))
+            or parsed.password is not None or parsed.query or parsed.fragment
+            or (parsed.scheme != "ssh" and parsed.username is not None)):
+        raise ValueError("Git URL 重写结果含凭据或使用了未支持的地址格式")
+    return url
+
+
+@without_git_transport()
+def clone_context(root, declared):
+    directory = Path(root.anchor)
+    if os.path.lexists(directory / ".git"):
+        raise ValueError("无法确认独立克隆命令的 Git 配置")
+    origin = effective_url(directory, declared)
+    if origin != effective_url(root, declared):
+        raise ValueError("Home 的局部 Git URL 重写与独立克隆环境不同，请先确认可继承的远端地址")
+    return directory, origin
+
+
+def checked_origin(path, expected):
+    if expected is None:
+        raise ValueError("清单缺少可核对的克隆地址")
+    url = effective_url(path, expected)
+    if git_value(path, "remote", "get-url", "origin") != url:
+        raise ValueError("origin 与清单的实际克隆地址不符")
+    return url
+
+
+def require_clean(path):
+    git_dir = Path(git_value(path, "rev-parse", "--absolute-git-dir"))
+    if any((git_dir / operation).exists() for operation in GIT_OPERATIONS):
+        raise ValueError("有尚未结束的 Git 操作")
+    settings = home_git(path, "config", "--null", "--get-regexp", r"^filter\..*\.(clean|process)$", text=False)
+    if settings.returncode not in (0, 1):
+        raise ValueError("无法检查 Git 过滤器")
+    if settings.stdout:
+        drivers = {
+            key.partition(b"\n")[0].rsplit(b".", 1)[0].removeprefix(b"filter.")
+            for key in settings.stdout.split(b"\0") if key
+        }
+        paths = git_output(path, "ls-files", "-z", text=False)
+        if paths:
+            attributes = git_output(path, "check-attr", "-z", "--stdin", "filter", text=False, stdin_data=paths)
+            fields = iter(attributes.split(b"\0")[:-1])
+            if any(driver in drivers for _, _, driver in zip(fields, fields, fields, strict=True)):
+                raise ValueError("存在会执行外部程序的 Git 过滤器，无法只读确认工作区状态")
+
+    if git_value(path, "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=dirty"):
+        raise ValueError("有未提交或未跟踪的文件")
+    for child in initialized_submodules(path):
+        require_clean(path / child)
+
+
+def initialized_submodules(path):
+    index = git_output(path, "ls-files", "--stage", "-z", text=False)
+    modules = {}
+    for record in index.split(b"\0"):
+        if not record.startswith(b"160000 "):
+            continue
+        attributes, name = record.split(b"\t", 1)
+        relative = os.fsdecode(name)
+        child = path / relative
+        if child != child.resolve() or not child.is_relative_to(path):
+            raise ValueError("子模块目录经过重定向")
+        if (child / ".git").exists():
+            if Path(git_value(child, "rev-parse", "--show-toplevel")).resolve() != child:
+                raise ValueError("无法确认子模块 Git 根")
+            modules[relative] = attributes.split(b" ")[1]
+    return modules
+
+
+@without_git_transport()
+def check_submodule_targets(path, ref):
+    modules = initialized_submodules(path)
+    if not modules:
+        return
+    objects = git_output(
+        path, "--literal-pathspecs", "ls-tree", "-rz", ref, "--", *modules, text=False,
+    )
+    target = {}
+    for record in objects.split(b"\0"):
+        if record.startswith(b"160000 "):
+            attributes, name = record.split(b"\t", 1)
+            target[os.fsdecode(name)] = attributes.split(b" ")[2]
+    changed = [name for name, current in modules.items() if target.get(name) != current]
+    if changed:
+        raise ValueError(f"目标会改变已初始化子模块的引用，需先审阅子模块操作：{', '.join(changed)}")
+
+
+def fetch_rules(path, target):
+    config = home_git(path, "config", "--get-all", "remote.origin.fetch")
+    if config.returncode not in (0, 1):
+        raise ValueError("无法读取 origin 的 Fetch 配置")
+    source = f"refs/heads/{target}"
+    destination = f"refs/remotes/origin/{target}"
+    rules = config.stdout.splitlines()
+    if any(rule.startswith("^") and fnmatchcase(source, rule[1:]) for rule in rules):
+        raise ValueError("目标分支被现有 Fetch 规则排除")
+    for rule in rules:
+        src, separator, dest = rule.lstrip("+").partition(":")
+        if not separator:
+            continue
+        if "*" in src and fnmatchcase(source, src):
+            prefix, _, suffix = src.partition("*")
+            match = source[len(prefix):len(source) - len(suffix)]
+            dest = dest.replace("*", match)
+        elif src != source:
+            continue
+        if dest != destination:
+            raise ValueError("现有 Fetch 规则优先将此分支映射到其他引用，无法核对 origin 跟踪分支")
+        return {"refspecs": rules, "add_tracking_rule": False}
+    return {"refspecs": rules, "add_tracking_rule": True}
+
+
+def empty_destination(path):
+    if not path.exists():
+        return None
+    if not path.is_dir() or any(path.iterdir()):
+        raise ValueError("目标目录已有内容")
+    info = path.stat()
+    return [info.st_dev, info.st_ino]
+
+
+def archive_root(root):
+    destination = root.with_name(f"{root.name}-archived-sources")
+    if destination != destination.resolve() or (destination.exists() and not destination.is_dir()):
+        raise ValueError("归档目录不可用或经过重定向")
+    return destination
+
+
+def archive_worktrees(path):
+    def fail(error):
+        raise error
+
+    registrations = {}
+    for directory, children, _ in os.walk(path, followlinks=False, onerror=fail):
+        marker = Path(directory) / ".git"
+        if ".git" in children:
+            children.remove(".git")
+        if not os.path.lexists(marker):
+            continue
+        current = Path(directory)
+        if marker.is_symlink():
+            raise ValueError(f"归档目录内存在重定向的 Git 元数据：{current.relative_to(path)}")
+        if marker.is_file():
+            contents = marker.read_bytes()
+            if not contents.startswith(b"gitdir: ") or Path(os.fsdecode(contents[8:].strip())).is_absolute():
+                raise ValueError(f"归档目录内存在不可随目录移动的 Git 路径：{current.relative_to(path)}")
+        top, common = git_value(
+            current, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+        ).splitlines()
+        if Path(top).resolve() != current or not Path(common).resolve().is_relative_to(path):
+            raise ValueError(f"归档目录内存在外部 Git 依赖：{current.relative_to(path)}")
+        configured = home_git(current, "config", "--path", "--get", "core.worktree")
+        if configured.returncode not in (0, 1) or (
+            configured.returncode == 0 and Path(configured.stdout.removesuffix("\n")).is_absolute()
+        ):
+            raise ValueError(f"归档目录内存在不可随目录移动的 core.worktree：{current.relative_to(path)}")
+        trees = git_value(current, "worktree", "list", "--porcelain")
+        if sum(line.startswith("worktree ") for line in trees.splitlines()) != 1:
+            raise ValueError(f"另有已登记的 Git worktree：{current.relative_to(path)}")
+        registrations[current.relative_to(path).as_posix()] = trees
+    # Deinitialized submodules can still have external worktree registrations.
+    for registry in (path / ".git/modules").rglob("worktrees"):
+        if registry.is_dir() and (registry.parent / "HEAD").is_file() and any(registry.iterdir()):
+            raise ValueError("子模块仍有已登记的 Git worktree")
+    return registrations
+
+
+@without_git_transport()
+def archive_snapshot(root, directory, url):
+    path = source_path(root, directory)
+    if not path.exists():
+        return None
+    checkout = original_clone(path)
+    origin = checked_origin(path, url)
+    trees = archive_worktrees(path)
+    require_clean(path)
+    return {"checkout": checkout, "worktrees": trees, "origin": origin}
+
+
+@without_git_transport()
+def switch_snapshot(path, target, url):
+    checkout = original_clone(path)
+    if checkout["branch"] is None:
+        raise ValueError("当前是 detached HEAD")
+    if checkout["branch"] == target:
+        return None
+    origin = checked_origin(path, url) if url else None
+    trees = git_value(path, "worktree", "list", "--porcelain")
+    if f"branch refs/heads/{target}" in trees.splitlines():
+        raise ValueError("目标分支已在另一 worktree 检出")
+    require_clean(path)
+    local = ref_oid(path, f"refs/heads/{target}")
+    snapshot = {"checkout": checkout, "local": local, "worktrees": trees, "origin": origin}
+    if not local:
+        if not origin:
+            raise ValueError("目标分支缺失且清单未登记克隆地址")
+        snapshot["remote"] = ref_oid(path, f"refs/remotes/origin/{target}")
+        snapshot.update(fetch_rules(path, target))
+    if local or snapshot.get("remote"):
+        check_submodule_targets(path, f"refs/heads/{target}" if local else f"refs/remotes/origin/{target}")
+    return snapshot
+
+
+@without_git_transport()
+def plan(root, branch, projects, actions):
+    home = home_identity(root)
+    data = manifest_bytes(root)
+    active = repositories(root, data)
+    state = read_state(root)
+    validate_home_paths(root, RULERS_DIR, [])
+    index, tracked, gitlinks = home_index(root, home)
+    protected = tracked | gitlinks
+    known_projects = {repo.project for repo in active.values()} | {
+        entry["project"] for entry in state["owned"].values()
+    }
+    if unknown := set(projects) - known_projects:
+        raise ValueError(f"未登记的项目 {', '.join(sorted(unknown))}")
+
+    operations, skipped = [], []
+    for directory, entry in sorted(state["owned"].items()):
+        if directory in active or "archive" not in actions or (projects and entry["project"] not in projects):
+            continue
+        try:
+            if any(home_paths_overlap(Path(directory), Path(other)) for other in (*active, *protected)):
+                raise ValueError("目录与仍登记的业务仓或 Home 跟踪内容重叠")
+            validate_home_paths(root, RULERS_DIR, [directory])
+            snapshot = archive_snapshot(root, directory, entry["url"])
+            operations.append({
+                "action": "archive", "directory": directory, **entry,
+                "archive_root": str(archive_root(root)), "before": snapshot,
+            })
+        except (OSError, ValueError) as error:
+            skipped.append({"action": "archive", "directory": directory, "reason": str(error)})
+
+    for directory, repo in sorted(active.items()):
+        if projects and repo.project not in projects:
+            continue
+        target = getattr(repo, branch) if branch != "keep" else None
+        entry = {"project": repo.project, "directory": directory, "url": repo.url}
+        action = "clone"
+        try:
+            if any(home_paths_overlap(Path(directory), Path(other)) for other in protected):
+                raise ValueError("目录与 Home 跟踪内容重叠")
+            validate_home_paths(root, RULERS_DIR, [directory])
+            path = source_path(root, directory)
+            if not (path / ".git").exists():
+                if "clone" in actions:
+                    if not repo.main or not repo.url:
+                        raise ValueError("克隆需要已确认的主分支和 GitLab 地址")
+                    _, origin = clone_context(root, repo.url)
+                    operations.append({
+                        "action": "clone", **entry, "target": repo.main, "before": empty_destination(path),
+                        "origin": origin,
+                    })
+                    if "switch" in actions and target and target != repo.main:
+                        operations.append({
+                            "action": "switch", **entry, "target": target, "after_clone": repo.main,
+                            "fetch": True, "add_tracking_rule": True, "origin": origin,
+                        })
+                continue
+            action = "switch"
+            if "switch" not in actions or branch == "keep":
+                continue
+            if target is None:
+                raise ValueError("目标分支待确认或未登记")
+            snapshot = switch_snapshot(path, target, repo.url)
+            if snapshot is not None:
+                operations.append({
+                    "action": "switch", **entry, "target": target, "before": snapshot,
+                    "fetch": not (snapshot["local"] or snapshot.get("remote")),
+                    "add_tracking_rule": snapshot.get("add_tracking_rule", False),
+                })
+        except (OSError, ValueError) as error:
+            skipped.append({"action": action, "directory": directory, "reason": str(error)})
+
+    report = {
+        "home": home, "index": index, "manifest": content_hash(data), "state": identity(state),
+        "branch": branch, "projects": sorted(projects), "actions": list(actions),
+        "operations": sorted(operations, key=lambda item: ACTIONS.index(item["action"])),
+        "skipped": skipped,
+    }
+    return {**report, "review_id": identity(report)}
+
+
+def write_git(path, *args):
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    result = subprocess.run(
+        ["git", "-C", str(path), *args], env=env, stdin=subprocess.DEVNULL,
+        stdout=sys.stderr, check=False,
+    )
+    if result.returncode:
+        raise ValueError(f"git {args[0]} 执行失败")
+
+
+def clone(root, item):
+    path = source_path(root, item["directory"])
+    if empty_destination(path) != item["before"]:
+        raise ValueError("克隆目标目录已变化")
+    clone_directory, origin = clone_context(root, item["url"])
+    if origin != item["origin"]:
+        raise ValueError("克隆的实际远端已变化")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".home-clone-", dir=path.parent) as temporary:
+        checkout = Path(temporary) / "checkout"
+        # Git can load additional gitdir-conditioned rewrites once it has
+        # created the destination. A unique, exact one-hop alias pins transport
+        # to the reviewed endpoint in both configuration scopes.
+        alias = (Path(temporary) / "approved-origin").as_uri()
+        transport = Path(temporary) / "transport.gitconfig"
+        write_git(clone_directory, "config", "--file", str(transport),
+                  f"url.{item['origin']}.insteadOf", alias)
+        write_git(clone_directory, "-c", f"include.path={transport}", "clone",
+                  "--single-branch", "--no-recurse-submodules",
+                  "--branch", item["target"], "--", alias, str(checkout))
+        write_git(checkout, "remote", "set-url", "origin", item["url"])
+        if (original_clone(checkout)["branch"] != item["target"]
+                or checked_origin(checkout, item["url"]) != item["origin"]):
+            raise ValueError("新克隆的分支或实际远端与计划不符")
+        if source_path(root, item["directory"]) != path or empty_destination(path) != item["before"]:
+            raise ValueError("克隆目标目录已变化")
+        checkout.rename(path)
+
+
+def archive(root, item):
+    directory = item["directory"]
+    if archive_snapshot(root, directory, item["url"]) != item["before"]:
+        raise ValueError("归档仓库的状态已变化")
+    path = source_path(root, directory)
+    if item["before"] is None:
+        return None
+    base = archive_root(root)
+    if str(base) != item["archive_root"]:
+        raise ValueError("归档目录已变化")
+    base.mkdir(exist_ok=True)
+    destination = Path(tempfile.mkdtemp(prefix="repo-", dir=base)) / directory
+    destination.parent.mkdir(parents=True)
+    path.rename(destination)
+    return str(destination)
+
+
+def switch(root, item, cloned):
+    path = source_path(root, item["directory"])
+    target = item["target"]
+    snapshot = switch_snapshot(path, target, item["url"])
+    if "after_clone" in item:
+        if item["directory"] not in cloned:
+            raise ValueError("本次克隆尚未完成")
+        if (snapshot is None or snapshot["checkout"]["branch"] != item["after_clone"]
+                or snapshot["origin"] != item["origin"]):
+            raise ValueError("新克隆的当前分支或实际远端与计划不同")
+    elif snapshot != item["before"]:
+        raise ValueError("当前分支、目标引用或工作树状态已变化")
+
+    options = ("--no-overwrite-ignore", "--no-recurse-submodules")
+    if snapshot["local"]:
+        write_git(path, "checkout", *options, target, "--")
+        return
+    remote = f"refs/remotes/origin/{target}"
+    if not snapshot["remote"]:
+        write_git(path, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=",
+                  "origin", f"refs/heads/{target}:{remote}")
+        check_submodule_targets(path, remote)
+    if snapshot["add_tracking_rule"]:
+        write_git(path, "remote", "set-branches", "--add", "origin", target)
+    write_git(path, "checkout", *options, "-b", target, "--track", remote)
+
+
+def apply(root, *, branch, projects, actions, review_id, reviewed_by, evidence, approved_actions=None):
+    if not reviewed_by.strip() or not evidence.strip():
+        raise ValueError("执行需要审批人及用户授权依据")
+    with without_git_transport():
+        home_identity(root)
+    with maintenance_lock(layout=resolve_layout(root, RULERS_DIR)):
+        reviewed = plan(root, branch, projects, actions)
+        if reviewed["review_id"] != review_id:
+            raise ValueError("清单或 Git 状态已变化，请重新预览并确认")
+        data = manifest_bytes(root)
+        state = read_state(root)
+        if content_hash(data) != reviewed["manifest"] or identity(state) != reviewed["state"]:
+            raise ValueError("清单或同步记录已变化，请重新预览")
+        selected = [
+            item for item in reviewed["operations"]
+            if approved_actions is None or item["action"] in approved_actions
+        ]
+        approved_clones = {item["directory"] for item in selected if item["action"] == "clone"}
+        registered = {
+            item["directory"]: {key: item[key] for key in ("project", "url")}
+            for item in selected
+            if item["action"] != "archive"
+            and ("after_clone" not in item or item["directory"] in approved_clones)
+        }
+        if selected:
+            destination = state_path(root)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryFile(dir=destination.parent):
+                pass
+            state["owned"].update(registered)
+            state["retired"] = sorted(set(state["retired"]) - set(registered))
+            save_state(root, state)
+        completed, failed, state_errors, skipped, cloned = [], [], [], list(reviewed["skipped"]), set()
+        for item in reviewed["operations"]:
+            action, directory = item["action"], item["directory"]
+            summary = {key: item[key] for key in ("action", "project", "directory")}
+            if approved_actions is not None and action not in approved_actions:
+                skipped.append({**summary, "reason": "用户未批准该动作"})
+                continue
+            with without_git_transport():
+                current = home_identity(root)
+                if (manifest_bytes(root) != data or current != reviewed["home"]
+                        or home_index(root, current)[0] != reviewed["index"]):
+                    raise ValueError("执行期间清单或 Home 状态已变化，请重新预览")
+            if "after_clone" in item and directory not in cloned:
+                skipped.append({**summary, "reason": "本次克隆尚未完成"})
+                continue
+            try:
+                if action == "clone":
+                    clone(root, item)
+                    cloned.add(directory)
+                elif action == "archive":
+                    summary["archived_to"] = archive(root, item)
+                elif action == "switch":
+                    switch(root, item, cloned)
+            except (OSError, ValueError) as error:
+                failed.append({**summary, "reason": str(error)})
+            else:
+                completed.append(summary)
+                if action == "archive":
+                    state["owned"].pop(directory)
+                    state["retired"] = sorted({*state["retired"], directory})
+                    try:
+                        save_state(root, state)
+                    except (OSError, ValueError) as error:
+                        state_errors.append({**summary, "reason": str(error)})
+                        break
+    return {"review_id": review_id, "reviewed_by": reviewed_by, "evidence": evidence,
+            "completed": completed, "failed": failed, "state_errors": state_errors, "skipped": skipped}
+
+
+@without_git_transport()
+def mapping_roots(root):
+    home_identity(root)
+    active = repositories(root, manifest_bytes(root))
+    state = read_state(root)
+    roots = []
+    for directory in active:
+        path = source_path(root, directory)
+        if (path / ".git").exists():
+            try:
+                original_clone(path)
+            except ValueError:
+                continue
+            roots.append(directory)
+    return roots, sorted(set(state["retired"]) - set(active))
+
+
+def show_plan(reviewed):
+    print(f"计划 {reviewed['review_id']}")
+    for item in reviewed["operations"]:
+        kind = item["action"]
+        if kind == "clone":
+            detail = f"{item['target']} · {item['origin']}"
+        elif kind == "archive":
+            detail = f"{item['archive_root']} · {item['before']['origin']}" if item["before"] else "目录已移出，记录映射清理"
+        else:
+            current = item.get("after_clone") or item["before"]["checkout"]["branch"]
+            detail = f"{current} → {item['target']}"
+            if item["fetch"] or item["add_tracking_rule"]:
+                detail += " · " + "、".join(
+                    text for key, text in (("fetch", "获取远端分支"), ("add_tracking_rule", "添加跟踪配置")) if item[key]
+                )
+                detail += " · " + (item.get("origin") or item["before"]["origin"])
+        print(f"  {kind} {item['directory']} · {detail}")
+    for item in reviewed["skipped"]:
+        print(f"  跳过 {item['directory']} · {item['reason']}")
+    if not reviewed["operations"]:
+        print("当前没有待执行动作")
+
+
+def interactive(root=ROOT):
+    if not sys.stdin.isatty():
+        raise ValueError("非交互使用 plan 预览，并以批准的计划标识调用 apply")
+    selection = {"": "keep", "0": "keep", "1": "main", "2": "test"}
+    while True:
+        answer = input("0 保持分支，1 切主分支，2 切测试分支（回车默认 0，q 退出） ").strip().lower()
+        if answer == "q":
+            raise KeyboardInterrupt
+        if answer in selection:
+            break
+    branch = selection[answer]
+    reviewed = plan(root, branch, (), ACTIONS)
+    show_plan(reviewed)
+    names = {"clone": "克隆", "archive": "归档", "switch": "切分支"}
+    approved = set()
+    for action in ACTIONS:
+        count = sum(item["action"] == action for item in reviewed["operations"])
+        if count and input(f"同意{names[action]}这 {count} 项？[y/N] ").strip().lower() in {"y", "yes"}:
+            approved.add(action)
+    if not approved:
+        return 0
+    report = apply(root, branch=branch, projects=(), actions=ACTIONS, review_id=reviewed["review_id"],
+                   reviewed_by=getpass.getuser(), evidence="Approved in interactive terminal", approved_actions=approved)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return int(bool(report["failed"] or report["state_errors"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command")
+    preview = commands.add_parser("plan", help="输出只读审阅计划")
+    execute = commands.add_parser("apply", help="执行已批准的计划")
+    for command in (preview, execute):
+        command.add_argument("--branch", choices=("keep", "main", "test"), default="keep")
+        command.add_argument("--project", action="append", default=[], help="完整项目路径，可重复")
+        command.add_argument("--action", choices=ACTIONS, action="append")
+    for name in ("review-id", "reviewed-by", "evidence"):
+        execute.add_argument(f"--{name}", required=True)
+    options = parser.parse_args()
+    try:
+        if options.command is None:
+            return interactive()
+        projects = sorted(set(options.project))
+        actions = tuple(action for action in ACTIONS if action in (options.action or ACTIONS))
+        if options.command == "plan":
+            result = plan(ROOT, options.branch, projects, actions)
+        else:
+            result = apply(ROOT, branch=options.branch, projects=projects, actions=actions,
+                           review_id=options.review_id, reviewed_by=options.reviewed_by, evidence=options.evidence)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(bool(result.get("failed") or result.get("state_errors")))
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(130, "\n已取消\n")
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"ERROR: {error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

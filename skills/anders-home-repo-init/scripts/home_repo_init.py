@@ -33,14 +33,22 @@ WORKFLOW = "docs/ads-home-repo-workflow.md"
 START = ".agents/skills/ads-start/"
 CACHE = ".ads-home-repo/cache"
 MANIFEST_READER = START + "scripts/home_manifest.py"
+LEGACY_MANIFEST_READER = "sha256:cada8bebb2f84b76fb0719c90da76e1d425d4e24ef05fed78a1e2d7d466d77e4"
+START_SCRIPT = START + "scripts/ads_start.py"
+MAINTENANCE_TOOLS = {
+    "scripts/home_repos.py": "home_repos.py",
+    "scripts/home_repos_openidea.py": "home_repos_openidea.py",
+}
 TEMPLATES = {
     "README.md": "README.md",
     WORKFLOW: "workflow.md",
     START + "SKILL.md": "SKILL.md",
-    START + "scripts/ads_start.py": "ads_start.py",
+    START_SCRIPT: "ads_start.py",
+    **MAINTENANCE_TOOLS,
 }
 ENTRY_MARKERS = (b"<!-- ads-home-repo:begin -->", b"<!-- ads-home-repo:end -->")
 PROFILE_MARKERS = (b"<!-- ads-home-workflow:begin -->", b"<!-- ads-home-workflow:end -->")
+SOURCES_MARKERS = (b"<!-- ads-home-sources:begin -->", b"<!-- ads-home-sources:end -->")
 
 
 def _canonical_root(raw):
@@ -66,16 +74,17 @@ def _read(root, relative):
     return path.read_bytes()
 
 
-def _with_marked_entry(current, addition, markers):
+def _with_marked_entry(current, addition, markers, *, target="AGENTS.md"):
     before, after = markers
-    count = current.count(before), current.count(after)
+    normalized = current.replace(b"\r\n", b"\n")
+    count = normalized.count(before), normalized.count(after)
     if count == (0, 0):
         return _append(current, addition)
     if count == (1, 1):
-        start, end = current.index(before), current.index(after)
-        if start < end and current[start:end + len(after)] == addition.rstrip(b"\n"):
+        start, end = normalized.index(before), normalized.index(after)
+        if start < end and normalized[start:end + len(after)] == addition.rstrip(b"\n"):
             return current
-    raise ValueError("Existing AGENTS.md has conflicting ADS Home markers. Review the entry before planning.")
+    raise ValueError(f"Existing {target} has conflicting ADS Home markers. Review the entry before planning.")
 
 
 def _append(current, addition):
@@ -190,6 +199,50 @@ def _validate_existing_payload(target, current, generated):
         raise ValueError(f"Existing {target} cannot serve as the ADS Home entry. Review or relocate it before adoption.")
 
 
+def _default_branch_block(content, assignment):
+    functions = [node for node in ast.parse(content).body
+                 if isinstance(node, ast.FunctionDef) and node.name == "_repository_base"]
+    if len(functions) != 1:
+        return None
+    matches = [
+        (statement.orelse, index)
+        for statement in functions[0].body if isinstance(statement, ast.If)
+        for index, node in enumerate(statement.orelse)
+        if ast.dump(node) == assignment
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _with_unconfirmed_base_check(current, generated):
+    if current == generated:
+        return current
+    assignment = ast.dump(ast.parse('branch = repo["main_branch"]').body[0])
+    selected = _default_branch_block(current, assignment)
+    if selected is None:
+        raise ValueError(f"Cannot verify the default branch in customized {START_SCRIPT}. Review the null-branch guard.")
+    block, position = selected
+    template, template_position = _default_branch_block(generated, assignment)
+    guard = template[template_position + 1]
+    if len(block) <= position + 1:
+        raise ValueError(f"No default-branch lookup follows the assignment in {START_SCRIPT}")
+    following = block[position + 1]
+    if ast.dump(following) == ast.dump(guard):
+        return current
+    original = block[position]
+    if original.end_lineno >= following.lineno:
+        raise ValueError(f"Separate the default-branch lookup from its assignment in {START_SCRIPT} before adoption")
+    lines = current.splitlines(keepends=True)
+    indent = lines[original.lineno - 1][:original.col_offset]
+    newline = b"\r\n" if lines[original.end_lineno - 1].endswith(b"\r\n") else b"\n"
+    insert = b"".join(indent + line.encode() + newline for line in ast.unparse(guard).splitlines())
+    candidate = b"".join(lines[:original.end_lineno]) + insert + b"".join(lines[original.end_lineno:])
+    try:
+        ast.parse(candidate)
+    except SyntaxError as error:
+        raise ValueError(f"Could not preserve the indentation in {START_SCRIPT} while adding the null-branch guard") from error
+    return candidate
+
+
 def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root):
     git_identity = home_identity(root)
     rulers_dir = choose_rulers_dir(root, explicit_rulers_dir)
@@ -227,16 +280,26 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
     validate_home_paths(root, rulers_dir, exclusions)
 
     files = {}
+    maintenance_replacements = []
     for target, template in TEMPLATES.items():
         current = _read(root, target)
         generated = _template(template, HOME_NAME=name, RULERS_DIR_LITERAL=json.dumps(rulers_dir))
-        if current is None:
-            files[target] = generated
-        else:
+        if current is not None and target not in MAINTENANCE_TOOLS:
             _validate_existing_payload(target, current, generated)
+        desired = current if current is not None else generated
+        if target in MAINTENANCE_TOOLS:
+            desired = generated
+            if current is not None and current != desired:
+                maintenance_replacements.append(target)
+        elif target == WORKFLOW:
+            desired = _with_marked_entry(desired, _template("sources-workflow.md"), SOURCES_MARKERS, target=WORKFLOW)
+        elif target == START_SCRIPT and current is not None:
+            desired = _with_unconfirmed_base_check(current, generated)
+        if desired != current:
+            files[target] = desired
     reader = (SKILL / "scripts/home_manifest.py").read_bytes()
     installed_reader = _read(root, MANIFEST_READER)
-    if installed_reader is None:
+    if installed_reader is None or content_hash(installed_reader) == LEGACY_MANIFEST_READER:
         files[MANIFEST_READER] = reader
     elif installed_reader != reader:
         raise ValueError(
@@ -245,11 +308,9 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
     if manifest != existing_manifest:
         files["repos.yaml"] = manifest
     entry = _read(root, "AGENTS.md") or b""
-    updated = _with_marked_entry(entry.replace(b"\r\n", b"\n"), _template("AGENTS.md"), ENTRY_MARKERS)
-    if updated != entry.replace(b"\r\n", b"\n"):
-        files["AGENTS.md"] = _with_marked_entry(
-            entry, _template("AGENTS.md"), ENTRY_MARKERS
-        )
+    updated = _with_marked_entry(entry, _template("AGENTS.md"), ENTRY_MARKERS)
+    if updated != entry:
+        files["AGENTS.md"] = updated
     ignore = _read(root, ".gitignore") or b""
     ignore_roots = set(clone_roots)
     for repo in repositories:
@@ -292,7 +353,7 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
             "projects": {"workspace": {"profile": candidates["PROJECT_PROFILE.md"]}},
         }))
     policy = "strict-cn" if _read(root, rulers_dir + "/RULERS_STATE.json") is None else None
-    return rulers_dir, scope, inputs, policy, len(repositories), source_directory
+    return rulers_dir, scope, inputs, policy, len(repositories), source_directory, maintenance_replacements
 
 
 def _engine(*args):
@@ -347,7 +408,7 @@ def main():
     try:
         if options.command == "init-plan":
             root = _canonical_root(options.project_root)
-            rulers_dir, scope, inputs, policy, count, source_directory = prepare(
+            rulers_dir, scope, inputs, policy, count, source_directory, replacements = prepare(
                 root, options.home_name, options.manifest, options.rulers_dir,
                 plan_source_root=options.plan_source_root,
             )
@@ -359,6 +420,8 @@ def main():
             result["home"]["registered_repositories"] = count
             if source_directory is not None:
                 result["home"]["source_directory"] = source_directory
+            if replacements:
+                result["home"]["maintenance_replacements"] = replacements
         else:
             plan = read_json(options.plan)
             if plan.get("mode") != "home":

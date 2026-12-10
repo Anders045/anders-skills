@@ -17,6 +17,8 @@ HOME_TARGETS = frozenset({
     ".gitignore",
     "repos.yaml",
     "docs/ads-home-repo-workflow.md",
+    "scripts/home_repos.py",
+    "scripts/home_repos_openidea.py",
     ".agents/skills/ads-start/SKILL.md",
     ".agents/skills/ads-start/scripts/ads_start.py",
     ".agents/skills/ads-start/scripts/home_manifest.py",
@@ -114,7 +116,7 @@ def _relative(value):
     return Path(value)
 
 
-def _overlaps(left, right):
+def home_paths_overlap(left, right):
     left_key = Path(left.as_posix().casefold())
     right_key = Path(right.as_posix().casefold())
     return left_key.is_relative_to(right_key) or right_key.is_relative_to(left_key)
@@ -148,7 +150,7 @@ def validate_home_paths(root, rulers_dir, excluded_roots):
     checked_home_path(root, ".rulers-work", directory=True)
     checked_home_path(root, rulers_dir + "/.transactions", directory=True)
     reserved = set(map(Path, HOME_FIXED_FILES | set(HOME_LOCAL_ROOTS)))
-    if any(_overlaps(rulers, item) for item in reserved):
+    if any(home_paths_overlap(rulers, item) for item in reserved):
         raise ValueError("Home rules directory overlaps a Home-managed path")
     for target in HOME_FIXED_FILES:
         path = checked_home_path(root, target)
@@ -162,9 +164,9 @@ def validate_home_paths(root, rulers_dir, excluded_roots):
         path = checked_path(root, value)
         if path.exists() and not path.is_dir():
             raise ValueError(f"Home exclusion must be a directory: {value}")
-        if any(_overlaps(relative, target) for target in reserved | {rulers}):
+        if any(home_paths_overlap(relative, target) for target in reserved | {rulers}):
             raise ValueError(f"Home exclusion overlaps a Home-managed path: {value}")
-        if any(_overlaps(relative, prior) for prior in accepted):
+        if any(home_paths_overlap(relative, prior) for prior in accepted):
             raise ValueError(f"Home exclusions overlap: {value}")
         accepted.append(relative)
 
@@ -411,7 +413,7 @@ def normalize_home_scope(root, rulers_dir, raw, topology, git_identity, state):
         raise ValueError(f"Invalid State managed_files: {rulers_dir}/RULERS_STATE.json; use plan-repair")
     path_checks.extend((_relative(name), "State-managed path") for name in sorted(managed))
     for relative, owner in path_checks:
-        if any(_overlaps(relative, Path(exclusion)) for exclusion in excluded):
+        if any(home_paths_overlap(relative, Path(exclusion)) for exclusion in excluded):
             raise ValueError(f"Home exclusion overlaps a {owner}: {relative}")
         if owner == "State-managed path":
             checked_home_path(root, relative.as_posix())

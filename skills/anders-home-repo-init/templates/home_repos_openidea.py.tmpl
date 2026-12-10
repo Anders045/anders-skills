@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Apply Home repository mappings in OpenIDEA and open the project."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import MutableMapping
+
+from home_repos import ROOT, RULERS_DIR, interactive, mapping_roots, without_git_transport
+from rulers_lib.initialization_home import checked_home_path, home_identity
+from rulers_lib.paths import resolve_layout
+from rulers_lib.transactions import atomic_replace_bytes, maintenance_lock
+
+
+def read_settings(root):
+    try:
+        import tomlkit
+    except ImportError as error:
+        raise ValueError("OpenIDEA 扩展需要 Python 包 tomlkit") from error
+
+    path = checked_home_path(root, ".openidea/settings.toml")
+    original = path.read_bytes() if path.exists() else None
+    try:
+        document = tomlkit.parse(original or b"")
+    except tomlkit.exceptions.ParseError as error:
+        raise ValueError(f"OpenIDEA 配置无法解析 {path}") from error
+    vcs = document.setdefault("vcs", tomlkit.table())
+    if not isinstance(vcs, MutableMapping):
+        raise ValueError("OpenIDEA 配置的 vcs 必须是 TOML 表")
+    mappings = vcs.setdefault("mappings", tomlkit.table())
+    if not isinstance(mappings, MutableMapping):
+        raise ValueError("OpenIDEA 配置的 vcs.mappings 必须是 TOML 表")
+    added = mappings.setdefault("added", tomlkit.array().multiline(True))
+    excluded = mappings.get("excluded", [])
+    for paths in (added, excluded):
+        if not isinstance(paths, list) or not all(isinstance(entry, str) for entry in paths):
+            raise ValueError("OpenIDEA 映射必须是路径数组")
+    return path, original, document, added, excluded
+
+
+def mapping_changes(root, *, dry_run):
+    roots, retired = mapping_roots(root)
+    path, original, document, added, excluded = read_settings(root)
+    existing = {(root / entry).resolve() for entry in (*added, *excluded)}
+    retired_roots = {
+        root / entry for entry in retired
+        if not os.path.lexists(root / entry) and (root / entry).resolve() == root / entry
+    }
+    additions = [entry for entry in roots if (root / entry).resolve() not in existing]
+    remove_indices = [idx for idx, entry in enumerate(added) if root / entry in retired_roots]
+    removals = [str(added[idx]) for idx in remove_indices]
+    if not dry_run and (additions or removals):
+        for index in reversed(remove_indices):
+            del added[index]
+        added.extend(additions)
+        path.parent.mkdir(exist_ok=True)
+        current = checked_home_path(root, ".openidea/settings.toml")
+        if current != path or (path.read_bytes() if path.exists() else None) != original:
+            raise ValueError("OpenIDEA 配置已变化，请重新运行扩展")
+        atomic_replace_bytes(path, document.as_string().encode("utf-8"))
+    return {"added": additions, "removed": removals}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--maintain", action="store_true", help="先执行业务仓维护菜单")
+    mode.add_argument("--dry-run", action="store_true", help="预览 OpenIDEA 目录映射")
+    parser.add_argument("--no-open", action="store_true", help="写入映射后留在终端")
+    args = parser.parse_args()
+    launcher = None
+    if not (args.no_open or args.dry_run):
+        launcher = shutil.which("openidea")
+        if not launcher:
+            parser.error("找不到 openidea 命令。可用 --no-open 仅写入映射")
+    try:
+        outcome = 0
+        if args.maintain:
+            read_settings(ROOT)
+            outcome = interactive()
+        if args.dry_run:
+            result = mapping_changes(ROOT, dry_run=True)
+        else:
+            with without_git_transport():
+                home_identity(ROOT)
+            with maintenance_lock(layout=resolve_layout(ROOT, RULERS_DIR)):
+                result = mapping_changes(ROOT, dry_run=False)
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        if launcher:
+            opened = subprocess.run([launcher, str(ROOT)], check=False).returncode
+            return outcome or opened
+        return outcome
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(130, "\n已取消\n")
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"ERROR: {error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

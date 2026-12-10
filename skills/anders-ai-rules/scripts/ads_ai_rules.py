@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run ADS-AI-Rules or delegate an explicit Home request to the installed Home Skill."""
+"""Run Anders AI Rules or delegate an explicit Home request to the installed Home Skill."""
 from __future__ import annotations
 
 import os
@@ -12,15 +12,15 @@ def main():
     arguments = sys.argv[1:]
     entry = Path(os.path.abspath(__file__)).parents[1]
     if arguments[:1] == ["home"]:
-        home = entry.with_name("ads-home-repo-init")
+        home = entry.with_name("anders-home-repo-init")
         script = home / "scripts/home_repo_init.py"
         if not (home / "SKILL.md").is_file() or not script.is_file():
-            print("ERROR: Install ads-home-repo-init alongside ads-ai-rules for this Home request.", file=sys.stderr)
+            print("ERROR: Install anders-home-repo-init alongside anders-ai-rules for this Home request.", file=sys.stderr)
             return 1
         engine_scripts = home / "engine/scripts"
         if not (engine_scripts / "rulers_init.py").is_file() or not (engine_scripts / "rulers_lib/__init__.py").is_file():
             print(
-                "ERROR: ads-home-repo-init needs its local engine. For source verification, "
+                "ERROR: anders-home-repo-init needs its local engine. For source verification, "
                 "copy the shared engine into a temporary Home Skill directory.",
                 file=sys.stderr,
             )

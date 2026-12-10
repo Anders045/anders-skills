@@ -1,6 +1,6 @@
 ---
-name: ads-home-repo-init
-description: Prepare one reviewed plan to initialize an independent ADS Home Repo or adopt an existing Home. Use for Home rules, repository inventory, workflow, and installation of the project-local ads-start entry.
+name: anders-home-repo-init
+description: Prepare one reviewed plan to initialize an independent ADS Home Repo or adopt an existing Home. Use for Home rules, repository inventory, workflow, and installation of project-local task and repository maintenance tools.
 metadata:
   runtime: Python 3.11+ and Git 2.31+; locally available PyYAML for supplied manifests.
 ---
@@ -23,7 +23,7 @@ metadata:
 # 获批创建目录时，追加 --create-source-root="<APPROVED_RELATIVE_PATH>"
 ```
 
-4. 核对生效的 `repos.yaml` 和业务仓目录。若批准过创建目录，检查 `home.source_directory.created_directories`。验证实际安装的 `--mode runtime`、`--mode context` 和 `--mode load --format text`。从 Profile 打开项目工作流。报告登记结果、待确认项、规则状态、Git 根和可检出基线。
+4. 核对生效的 `repos.yaml` 和业务仓目录。若批准过创建目录，检查 `home.source_directory.created_directories`。验证实际安装的 `--mode runtime`、`--mode context` 和 `--mode load --format text`。从 Profile 打开项目工作流，核对「维护业务仓」和两个项目内脚本。在原 Home 运行 `python3 -B scripts/home_repos.py plan` 验证预览入口。报告登记结果、待确认项、规则状态、Git 根和可检出基线。
 5. `git init`、clone、commit 和 push 各自确认范围和授权。首次 commit 先按适用规则审阅范围和提交信息。生成的 Home 工作流说明提交基线后怎样使用项目级 `ads-start`。
 
 固定入口已有人工作品且无法用于 ADS 时，先审阅现有内容及替代路径。旧任务报告比较已检出的 Git 规则树、实际规则文件、根加载入口、Home 工作流和项目级 `ads-start`。任务本机缓存和审阅记录留在其工作区。

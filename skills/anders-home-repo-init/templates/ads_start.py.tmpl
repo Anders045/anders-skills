@@ -804,6 +804,8 @@ def _repository_base(original, repo, start_ref, workflow_ref):
         ref = _repository_ref(original, requested)
     else:
         branch = repo["main_branch"]
+        if branch is None:
+            raise ValueError(f"Confirm main_branch in repos.yaml for {repo['path']} before using its default baseline")
         ref = "refs/heads/" + branch
         if _literal_ref_object(original, ref) is None:
             ref = "refs/remotes/origin/" + branch
