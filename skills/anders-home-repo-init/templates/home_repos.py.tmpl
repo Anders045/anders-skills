@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +30,7 @@ from rulers_lib.transactions import atomic_replace_bytes, maintenance_lock
 
 
 sys.path.insert(1, str(ROOT / HOME_START_DIR / "scripts"))
-from home_manifest import read_inventory
+from home_manifest import checked_origin, effective_url, read_inventory, repository_url
 
 
 STATE = f"{HOME_CACHE}/home-repos.json"
@@ -54,7 +53,7 @@ def repositories(root, content):
     source, base, entries = read_inventory(content, root)
     return {
         f"{source}/{row['path']}": Repository(
-            row["path"], f"{base.rstrip('/')}/{row['path']}.git" if base else None,
+            row["path"], repository_url(base, row["path"]),
             row["main_branch"], row["test_branch"],
         )
         for row in entries
@@ -165,22 +164,6 @@ def ref_oid(path, ref):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def effective_url(path, declared):
-    url = git_value(path, "ls-remote", "--get-url", declared)
-    if not url or not url.isprintable():
-        raise ValueError("Git 的实际远端地址无效")
-    scp_address = "://" not in url and re.fullmatch(r"(?:[\w.-]+@)?(?:[\w.-]+|\[[0-9A-Fa-f:]+\]):[^:]+", url)
-    if Path(url).is_absolute() or scp_address:
-        return url
-    parsed = urlsplit(url)
-    if (parsed.scheme not in {"file", "http", "https", "ssh"}
-            or not (parsed.hostname or parsed.scheme == "file" and parsed.path.startswith("/"))
-            or parsed.password is not None or parsed.query or parsed.fragment
-            or (parsed.scheme != "ssh" and parsed.username is not None)):
-        raise ValueError("Git URL 重写结果含凭据或使用了未支持的地址格式")
-    return url
-
-
 @without_git_transport()
 def clone_context(root, declared):
     directory = Path(root.anchor)
@@ -190,15 +173,6 @@ def clone_context(root, declared):
     if origin != effective_url(root, declared):
         raise ValueError("Home 的局部 Git URL 重写与独立克隆环境不同，请先确认可继承的远端地址")
     return directory, origin
-
-
-def checked_origin(path, expected):
-    if expected is None:
-        raise ValueError("清单缺少可核对的克隆地址")
-    url = effective_url(path, expected)
-    if git_value(path, "remote", "get-url", "origin") != url:
-        raise ValueError("origin 与清单的实际克隆地址不符")
-    return url
 
 
 def require_clean(path):

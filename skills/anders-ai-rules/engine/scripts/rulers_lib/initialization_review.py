@@ -6,31 +6,35 @@ from difflib import unified_diff
 from pathlib import Path
 
 from .initialization_home import HOME_TARGETS, checked_home_path
-from .module_contracts import content_hash
+from .module_contracts import checked_path, content_hash
 
 
-def verify_home_review(plan, plan_path):
+def verify_review(plan, plan_path):
     root = Path(plan["project_root"])
+    locate = checked_home_path if plan["mode"] == "home" else checked_path
     if plan_path is None:
-        raise ValueError("Home apply requires the reviewed plan file and its adjacent review artifact")
+        raise ValueError("Initialization requires the plan and its adjacent review artifact")
     path = Path(plan_path).absolute()
     if not path.is_relative_to(root / ".rulers-work") or path.suffix != ".json":
-        raise ValueError("Home apply requires a plan under the original .rulers-work directory")
-    checked_home_path(root, path.relative_to(root).as_posix(), required=True)
+        raise ValueError("Initialization requires a plan under the original .rulers-work directory")
+    locate(root, path.relative_to(root).as_posix(), required=True)
     review = path.with_suffix(".review.md").relative_to(root).as_posix()
-    report = checked_home_path(root, review)
+    report = locate(root, review)
     if not report.is_file():
-        raise ValueError("Home review artifact is missing: " + review)
+        raise ValueError("Initialization review artifact is missing: " + review)
     if content_hash(report.read_bytes()) != plan.get("review_sha256"):
-        raise ValueError("Home review artifact changed; restore the reviewed file or replan")
+        raise ValueError("Initialization review artifact changed; restore the reviewed file or replan")
 
 
 def review_markdown(plan):
+    from .review_rules import example_lines
+    from .version import RELEASE_VERSION
+
     home = plan["mode"] == "home"
     lines = [
         "# 初始化审阅计划",
         "",
-        f"状态：{plan['status']}；模式：{plan['mode']}",
+        f"引擎 {RELEASE_VERSION} · {plan['mode']} · {plan['status']}",
         "",
         "本次批准仅涵盖下列 Home 文件。Git 初始化、clone、commit 和 push 各自审核。"
         if home else "批准范围包含下列主、子工程写入。待处理项保持原规则；没有跨仓库原子 Git 提交。",
@@ -60,12 +64,13 @@ def review_markdown(plan):
         ])
     for name, scope in plan["changes"].items():
         framework_diffs = []
+        new_scripts = []
         lines.extend(
             [
                 "",
                 f"## {name}",
                 "",
-                f"代码根：`{scope['path'] or '.'}`；规则目录：`{scope['rulers_dir']}`",
+                f"代码根 `{scope['path'] or '.'}` · 规则目录 `{scope['rulers_dir']}` · {len(scope['files'])} 个文件",
                 "",
             ]
         )
@@ -77,7 +82,12 @@ def review_markdown(plan):
                 if (Path(plan["project_root"]) / scope["path"] / path).exists()
                 else "新增"
             )
-            lines.append(f"- {action} `{path}`")
+            note = ""
+            if encoded is not None and path.endswith(".md") and path.startswith(scope["rulers_dir"] + "/"):
+                count = example_lines(base64.b64decode(encoded).decode("utf-8", errors="replace"))
+                if count:
+                    note = f" · 围栏示例 {count} 行，请核对能否改为引用"
+            lines.append(f"- {action} `{path}`{note}")
         for path, encoded in scope["files"].items():
             if path.endswith("/source.json") and encoded is not None:
                 packet = json.loads(base64.b64decode(encoded))
@@ -161,12 +171,17 @@ def review_markdown(plan):
                 )
             )
             destination = lines
-            if (
+            if home and path in HOME_TARGETS and path.endswith(".py") and not old.exists():
+                destination = new_scripts
+            elif (
                 home and path not in HOME_TARGETS and path.startswith(scope["rulers_dir"] + "/")
                 and path != scope["rulers_dir"] + "/PROJECT_PROFILE.md"
             ):
                 destination = framework_diffs
             destination.extend(["", f"### {path}", "", "```diff", diff.rstrip(), "```"])
+        if new_scripts:
+            lines.extend(["", "<details>", "<summary>新增 Home 工具完整源码</summary>",
+                          *new_scripts, "", "</details>"])
         if framework_diffs:
             lines.extend([
                 "", "<details>", "<summary>AI Rulers 文件完整差异</summary>",

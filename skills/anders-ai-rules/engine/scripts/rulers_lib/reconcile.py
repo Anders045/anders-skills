@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import AbstractSet, Any, Literal
+from urllib.parse import unquote
 
 from .domains import expand_reverse_dependencies
 
@@ -125,6 +126,34 @@ def _split_values(value: str) -> tuple[str, ...]:
     return tuple(
         sorted({_normalized_text(item) for item in _CELL_SPLIT.split(value) if item.strip()})
     )
+
+
+def _observed_path(value: str) -> str | None:
+    value = value.strip()
+    link = re.fullmatch(r"\[[^\]]*\]\((.+)\)", value)
+    if link:
+        value = unquote(link[1].strip("<>"))
+    elif value.startswith("`") and value.endswith("`"):
+        value = value[1:-1]
+    elif " " in value and "/" not in value:
+        return None
+    value = re.sub(r"(?:#L\d+(?:-L?\d+)?|:\d+)$", "", value).removeprefix("./")
+    if any(part.casefold() in {"", ".", "..", ".git"} for part in value.split("/")):
+        return None
+    if re.fullmatch(r"[\w./()+ -]+\.[a-zA-Z][\w-]*", value):
+        return value
+    return None
+
+
+def observed_files(text: str):
+    """Only unambiguous project-relative file references, never prose or approvals."""
+    for line, cells in _table_rows(text.splitlines(), section="当前有效事实与约束", headers=_FACT_HEADERS):
+        if cells[1].casefold() != "observed":
+            continue
+        for entry in _split_values(cells[2]):
+            for token in entry.split("、"):
+                if path := _observed_path(token):
+                    yield line, path, _split_values(cells[3])
 
 
 def select_profile_sections(text: str, *, scopes: AbstractSet[str], always_sections: Sequence[str]) -> str:

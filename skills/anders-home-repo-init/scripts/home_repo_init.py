@@ -30,7 +30,28 @@ from home_manifest import EMPTY_MANIFEST, read_manifest
 from home_source_root import create_source_directories, missing_source_directories, read_registered_inventory
 
 
-LEGACY_MANIFEST_READER = "sha256:cada8bebb2f84b76fb0719c90da76e1d425d4e24ef05fed78a1e2d7d466d77e4"
+PREVIOUS_READERS = {
+    "sha256:cada8bebb2f84b76fb0719c90da76e1d425d4e24ef05fed78a1e2d7d466d77e4",
+    "sha256:a267fe2afd7e954d074c2a6e8ab9f99c65dcd2e69d37192a12c9c51988e2a6bf",
+}
+# Unmodified 1.0.0 generated entries from 0a49bee, including the appended sources block.
+PREVIOUS_DEFAULTS = {
+    HOME_START_SCRIPT: "sha256:ae0c4ac2801c2e3e8e766c31cd0ef9cde2020ba3dca42dff4e2fe76a33050954",
+    HOME_START_SKILL: "sha256:4eae4f78732241304462d985f7fb547404ca9d73ea7816460231b05197181c62",
+    HOME_WORKFLOW: "sha256:fff7e36252e37705a96eba10788472660780932cb7c0cc4e228e58336cac1e1c",
+}
+
+
+def _is_previous_default(target, content, rulers_dir):
+    if target not in PREVIOUS_DEFAULTS or content is None:
+        return False
+    normalized = content.replace(b"\r\n", b"\n")
+    if target == HOME_START_SCRIPT:
+        assignment = b"RULERS_DIR = " + json.dumps(rulers_dir).encode() + b"\n"
+        normalized = normalized.replace(assignment, b"RULERS_DIR = {{RULERS_DIR_LITERAL}}\n", 1)
+    return content_hash(normalized) == PREVIOUS_DEFAULTS[target]
+
+
 MAINTENANCE_TOOLS = {
     "scripts/home_repos.py": "home_repos.py",
     "scripts/home_repos_openidea.py": "home_repos_openidea.py",
@@ -181,20 +202,31 @@ def _write_candidate(root, relative, data):
             raise ValueError(f"Home candidate changed: {relative}; prepare a fresh review") from None
 
 
-def _script_commands(content):
+def _supports_task_entry(content):
+    """Check the public routes without executing a customized Home script."""
     try:
         tree = ast.parse(content)
     except (SyntaxError, ValueError):
-        return set()
-    main = any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
+        return False
+    main = next((node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"), None)
     if not main or b"__main__" not in content:
-        return set()
-    return {
-        node.args[0].value for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "add_parser" and node.args and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-    }
+        return False
+    commands = {}
+    summaries = set()
+    for node in ast.walk(main):
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            call = node.value
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "add_parser" and call.args and isinstance(call.args[0], ast.Constant)):
+                commands[node.targets[0].id] = call.args[0].value
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument" and isinstance(node.func.value, ast.Name)
+                and any(isinstance(arg, ast.Constant) and arg.value == "--summary" for arg in node.args)):
+            summaries.add(node.func.value.id)
+    return ({"source", "start", "resume", "attach"} <= set(commands.values())
+            and any(commands.get(key) == "resume" for key in summaries)
+            and any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "checked_origin" for node in ast.walk(tree)))
 
 
 def _validate_existing_workflow(content):
@@ -233,8 +265,10 @@ def _validate_existing_payload(target, current, generated):
             rb"(?m)^name:[ \t]+(?P<quote>['\"]?)anders-start(?P=quote)[ \t]*\r?$", frontmatter.group(1),
         ) and re.search(rb"(?m)^description:[ \t]+\S", frontmatter.group(1)))
     else:
-        required = _script_commands(generated)
-        compatible = bool(required and required <= _script_commands(current))
+        if not _supports_task_entry(current):
+            raise ValueError(f"Customized {target}: preserve local changes and review origin checks "
+                             "and resume --summary against the new template before adoption.")
+        return
     if not compatible:
         raise ValueError(f"Existing {target} cannot serve as the Anders Home entry. Review or relocate it before adoption.")
 
@@ -327,6 +361,10 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
     for target, template in TEMPLATES.items():
         current = _read(root, target)
         generated = _template(template, HOME_NAME=name, RULERS_DIR_LITERAL=json.dumps(rulers_dir))
+        if _is_previous_default(target, current, rulers_dir):
+            if b"\r\n" in current:
+                generated = generated.replace(b"\n", b"\r\n")
+            current = None
         if current is not None and target not in MAINTENANCE_TOOLS:
             _validate_existing_payload(target, current, generated)
         desired = current if current is not None else generated
@@ -344,7 +382,7 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
             files[target] = desired
     reader = (SKILL / "scripts/home_manifest.py").read_bytes()
     installed_reader = _read(root, HOME_MANIFEST_READER)
-    if installed_reader is None or content_hash(installed_reader) == LEGACY_MANIFEST_READER:
+    if installed_reader is None or content_hash(installed_reader) in PREVIOUS_READERS:
         files[HOME_MANIFEST_READER] = reader
     elif installed_reader != reader:
         raise ValueError(

@@ -41,5 +41,8 @@ INDEX 导航不构成依赖。依赖变更使受影响领域回到 draft，后�
 遵循目标入口，以绝对 ROOT 调用安装目录的 validator。已知选择时直接 `--mode load --domain NAME --rule PATH --format text`；范围未知时用 `--mode context` 发现领域/模块，再按 INDEX 选择。
 blocked=true、非零或非法 JSON 时只诊断/恢复；健康输出给出有效路由和画像选择范围。
 blocked=false 时，无关领域的维修提示不阻止本次健康任务；完整 runtime 校验仍报告全安装问题。
+多层索引可用 `--mode indexes --domain NAME` 一次读取该领域已采纳的索引全文和真实必读依赖。
+这是导航，执行前仍须按任务 load 正文、核心和画像。不能与 `--module`、`--rule` 合用。
+超过预算时用 `--mode load --domain NAME` 从该域 INDEX 逐级查找。已知叶子直接 load。
 load 已包含同源校验；仅选 domain 返回核心、画像和索引，并不包含全部叶子。条件核心文件可用
 `--rule core/RULER_MAINTENANCE.md` 等显式选择；提交规则仅在已安装 strict-cn 策略下可选。

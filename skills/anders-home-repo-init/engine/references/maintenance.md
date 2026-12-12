@@ -17,23 +17,37 @@
 
 ## 完整候选目录
 
-将目标领域复制到项目中位于 rulers 之外的候选目录，例如 `.rule-drafts/backend`。
+已安装领域先运行下列命令。自定义目录显式传 `--rulers-dir`。读取返回的 `candidate_dir`、
+`target_dir` 和 `suggested_plan`，按项目根定位。`files` 中的文件名相对 `candidate_dir`。
+每次生成独立草稿，保留旧草稿，排除独立维护的嵌套领域。
+
+```bash
+python3 engine/scripts/rulers_init.py rules-draft --project-root <PROJECT_ROOT> --domain frontend-web
+```
+
+按任务选实际领域，如 Web 设计用 `frontend-web`，移动端用 `frontend-app`，后端业务用 `backend`。
+尚未安装的领域按 [初始化流程](initialization.md) 准备最小完整候选。遇到漂移先核对人工修改。
 在候选目录中完成所有修改，并同步 INDEX 和 must_load_with。候选是该领域期望保留的
 完整 Markdown 文件集；缺少的文件表示删除，移动表现为删除旧路径并新增新路径。
 可只保留 INDEX 和实际需要的叶子，不必保留 registry 推荐的全部文件。
 
 ```bash
 python3 engine/scripts/rulers_init.py rules-plan --project-root <PROJECT_ROOT> \
-  --domain backend --candidate-dir .rule-drafts/backend \
-  --reason "缓存故障复盘；合并重复验证要求" --output .rule-plans/change.json
+  --domain frontend-web --candidate-dir <candidate_dir> \
+  --reason "<本次决定及其依据>" --output <suggested_plan>
 ```
 
+「以后沿用」「下次遵循」表示希望后续生效。具备条件时把单域激活列入待审计划，并明确告知用户。
+「先给我看计划」只限制本次执行。明确只要草稿、暂不激活或仍有未决语义时不纳入激活。
 需在同一批准内完成目标域激活时，按[审阅与激活](activation.md)核对条件，
 规划阶段追加 `--activate-on-apply`。计划列明完整
 候选差异、实际依赖、受影响域和唯一激活范围；执行时不能追加激活选项或扩大范围。
 无该选项的旧调用仍只采纳候选并保留 draft，不自动激活。
 
 检查 added/deleted/modified、activation_scope、affected_domains；展示实际正文 diff。
+核对计划的 `content_review`。它给出改动后的文件字节数、变动索引和围栏示例行数（不计规则元数据）。
+这些数据帮助定位应改为引用的示例。业务约束的充分性由任务和反例判断，不按行数删减。
+先给出「适用任务、以后怎么做、例外、来源与验收」，再列变动及被删除的条目。无需用户决定文件名。
 分别说明普通文字修订及会改变安全语义的调整。
 存在 supersedes 时，一并展示旧待激活记录及替换恢复依据的影响；批准新计划才可替换，
 不自动激活或回滚旧计划已采纳的内容。按 rule-quality 的最终候选复核要求审阅语义；
@@ -89,6 +103,10 @@ python3 engine/scripts/rulers_init.py rules-plan --project-root <PROJECT_ROOT> \
 规则准备状态只证明生产相关规则和流程已审阅，不证明具体版本或环境可发布，也不授予生产操作权限。
 
 ## 持续优化
+
+应用后从空白任务视角回查。按入口发现领域、逐级阅读相关索引，再用实际 `load --format text`
+核对代表任务拿到新增正文且旧要求已消失。再选一个不适用的相邻任务，确认它没有被迫加载专用规则，
+同时仍能找到自己的约束。缺实际批准时只报告候选与预期。没有运行开发任务时只报告加载验证。
 
 比较代表性任务的正确率、漏载、误放行、无必要确认和上下文成本。各模型均可按入口使用
 validator `--mode load --domain NAME --rule PATH --format text` 获取相同规则的展开正文。

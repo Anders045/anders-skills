@@ -30,6 +30,7 @@ python3 -B .agents/skills/anders-start/scripts/anders_start.py source \
 - 任务中有已核验的挂入登记时，`source` 返回 `worktree`，读取其 `root` 下的工作文件。未挂入的工程用原 Home 清单定位原始 clone，以任务清单的 `main_branch` 解析出固定提交，返回 `commit`。没有任务时，从原 Home 省去 `--task-id`。明确查询其他版本时传 `--ref`，使用本地分支、完整 Git ref 或完整的提交 SHA。
 - `ref` 和 `commit` 是本次选定的版本依据。对于固定提交，`checkout_ref`、`checkout_head` 和 `status` 仅描述原 clone 当前的检出，取证始终使用选定 SHA。工作文件的 `status` 为 `null` 时，按 `working_tree_evidence` 报告缺口。一次调查长时间运行或遇到文件变化时，重新核对版本和证据行。
 - 只读查询使用现有目录和本地 Git 对象。缺 clone、引用或任务登记有误时，逐仓记录阻塞。已登记工作树有问题时，当前任务源码留作待查。
+- `origin_check` 为 `verified` 表示清单地址经本机 Git 重写后与 origin 一致。`undeclared` 表示清单未给出可核实的地址，需说明来源缺口。来源冲突时暂停该仓选源和挂入，不得默默换仓。此检查不访问远端，也不证明本地分支为最新版本。
 
 ### 定位证据
 

@@ -92,6 +92,8 @@ python3 engine/scripts/rulers_init.py init-plan --project-root ROOT \
 隔离副本的候选审阅标记仅用于预演；实际身份在 init-apply 时记录，不得把预演当作用户批准。
 预演复制本地参与工程的普通文件，忽略 Git 元数据、依赖缓存、.plans、.transactions 和
 .rulers-work；声明的候选另行复制。大项目的初始化成本取决于本地文件规模，不属于日常加载成本。
+普通 Git 工程和直接子模块忽略 Git 确认未跟踪且已忽略的 `.log`、`.tmp` 和 `.pyc` 临时产物。
+已跟踪文件、规则目录、候选、画像中明确引用的本地观察依据及模块导出的证据仍参与核对。
 
 新安装默认 project-native；已有策略保留，显式 --policy 可选择新安装策略。
 已有安装的策略切换仍按 lifecycle 的明确升级流程处理，不绕过底层策略门禁。
@@ -139,6 +141,9 @@ python3 engine/scripts/rulers_init.py init-apply --plan ROOT/.rulers-work/init-P
 身份与证据来自此次真实批准。该批准涵盖计划中列出的主、子工程文件写入和适用性审阅，
 不涵盖任何 Git 网络操作或生产动作。计划绑定候选、原工程文件、Git 拓扑与实现；输入变动
 要求重新计划。脚本逐工程使用事务，先写子来源，最后采纳主工程快照。
+
+初始化计划协议 2 要求保留同目录同名的 `.review.md`。单项目、组合工程和 Home 均在应用及重试前
+核对审阅稿的原始字节。缺失或变化时恢复原稿，或按当前输入重新规划并审阅。旧计划和已开始的事务使用原构建恢复。
 
 .rulers-work 中的 execution.json 保存本次执行内容，发生中断后重跑同一个 init-apply。
 执行内容从批准计划确定性生成，仅替换本次审阅元数据及对应来源哈希；恢复时逐字节核对，不能通过改写执行记录重新定义规则。恢复须沿用首次 reviewer/evidence。

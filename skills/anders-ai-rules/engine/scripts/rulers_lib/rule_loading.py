@@ -105,9 +105,9 @@ def validate_index_routes(layout, *, index_path: str, paths):
             for path in sorted(allowed - visited)]
 
 
-def build_load_bundle(inspection, *, domains=(), rules=()):
-    from .validation import build_runtime_context, BUDGETS
-    context = build_runtime_context(inspection, requested_domains=domains)
+def build_load_bundle(inspection, *, domains=(), rules=(), indexes=False):
+    from .validation import build_runtime_context, BUDGETS, evidence_warnings
+    context = build_runtime_context(inspection, requested_domains=domains, for_load=True)
     if context["blocked"]:
         raise ValueError("Context is blocked; run its diagnostic command first")
     layout = inspection.layout
@@ -116,7 +116,11 @@ def build_load_bundle(inspection, *, domains=(), rules=()):
         value = inspection.state["domains"][domain]
         allowed.update(f"{layout.rulers_dir}/{value['target_dir']}/{name}" for name in value.get("required_files", [])
                        if rule_owner(f"{value['target_dir']}/{name}", inspection.state["domains"]) == domain)
-    queue = list(context["load"]["core"]) + list(context["load"]["indexes"])
+    queue = [] if indexes else list(context["load"]["core"]) + list(context["load"]["indexes"])
+    if indexes:
+        queue.extend(sorted(path for path in allowed if Path(path).name == "INDEX.md"
+                            and rule_owner(path.removeprefix(layout.rulers_dir + "/"),
+                                           inspection.state["domains"]) in domains))
     for rule in rules:
         relative = rule if rule.startswith(layout.rulers_dir + "/") else f"{layout.rulers_dir}/{rule}"
         if relative not in allowed:
@@ -139,13 +143,19 @@ def build_load_bundle(inspection, *, domains=(), rules=()):
             if dependency not in allowed:
                 raise ValueError(f"Dependency outside active selection: {dependency}; select its domain")
             queue.append(dependency)
-    if context["profile"]["path"]:
+    warnings = []
+    if not indexes and context["profile"]["path"]:
         source = resolve_safe_child(layout.project_root, context["profile"]["path"])
+        text = source.read_text(encoding="utf-8")
+        scopes = set(context["profile"]["scopes"])
+        warnings = evidence_warnings(layout.project_root, text, scopes)
         selected[context["profile"]["path"]] = select_profile_sections(
-            source.read_text(encoding="utf-8"), scopes=set(context["profile"]["scopes"]),
+            text, scopes=scopes,
             always_sections=context["profile"]["always_sections"],
         )
     content = "\n\n".join(f"<!-- {name} -->\n{text}" for name, text in selected.items())
+    if indexes:
+        content = "仅导航。选定规则后须用 --mode load 加载执行约束和项目画像。\n" + content
     total = len(content.encode("utf-8"))
     return {"files": list(selected), "available_rules": sorted(allowed), "bytes": total, "within_budget": total <= BUDGETS["fixed_chain_bytes"],
-            "content": content}
+            "content": content, "warnings": warnings}

@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from .domains import DependencyContractError
-from .initialization_home import HOME_TARGETS, home_file_identity, home_files, initialization_exclusions
+from .initialization_home import HOME_TARGETS, home_file_identity, home_files, home_git, initialization_exclusions
 from .module_contracts import checked_path, file_identity, read_json, json_bytes
 from .module_registry import registration_plan
 from .module_sync import sync_plan, apply_sync
@@ -43,23 +43,45 @@ def files_under(root, excluded=()):
                 yield path
 
 
-def snapshot(root, excluded=()):
-    return {
-        p.relative_to(root).as_posix(): file_identity(p)
-        for p in files_under(root, excluded)
-    }
+def ordinary_files(root, discovery, name):
+    """Exclude ignored transient outputs only. A tracked or referenced file always wins."""
+    main = name == discovery["root_scope"]
+    scope = discovery if main else discovery["modules"][name]
+    excluded = initialization_exclusions(discovery) if main else ()
+    rules = root / scope["rulers_dir"]
+    ignored_candidates = {}
+    protected = discovery.get("referenced_inputs")
+    git = protected is not None and (root / ".git").exists()
+    prefix = "" if main else scope["git"]["path"] + "/"
+    for path in files_under(root, excluded):
+        if git and not path.is_relative_to(rules) and path.suffix.lower() in {".log", ".tmp", ".pyc"}:
+            ignored_candidates[path.relative_to(root).as_posix()] = path
+        else:
+            yield path
+    if not ignored_candidates:
+        return
+    paths = b"".join(os.fsencode(p) + b"\0" for p in ignored_candidates)
+    result = home_git(root, "check-ignore", "-z", "--stdin", text=False, stdin_data=paths)
+    if result.returncode not in (0, 1):
+        # With no reliable Git answer, retain the original full input scope.
+        yield from ignored_candidates.values()
+        return
+    ignored = set(os.fsdecode(result.stdout).split("\0"))
+    preserved = set(protected)
+    for relative, path in ignored_candidates.items():
+        if relative not in ignored or prefix + relative in preserved:
+            yield path
 
 
 def snapshot_scope(root, discovery, name):
-    if name == discovery["root_scope"]:
-        if discovery["mode"] == "home":
-            return {relative: home_file_identity(path) for relative, path in home_files(root, discovery)}
-        return snapshot(root, initialization_exclusions(discovery))
-    return snapshot(root)
+    if discovery["mode"] == "home":
+        return {relative: home_file_identity(path) for relative, path in home_files(root, discovery)}
+    return {p.relative_to(root).as_posix(): file_identity(p) for p in ordinary_files(root, discovery, name)}
 
 
-def copy_inputs(source, destination, excluded=(), *, home=None):
-    paths = (path for _, path in home_files(source, home)) if home else files_under(source, excluded)
+def copy_inputs(source, destination, *, paths=None):
+    if paths is None:
+        paths = files_under(source)
     for path in paths:
         if path.is_symlink():
             continue
@@ -368,19 +390,21 @@ def project_batch(*, skill_root, root, discovery, settings, review, batch_id):
     with tempfile.TemporaryDirectory(prefix="rulers-init-preview-") as td:
         preview = Path(td).resolve()
         home = discovery["mode"] == "home"
+        root_scope = discovery["root_scope"]
         extra_targets = HOME_TARGETS if home else ()
-        copy_inputs(root, preview, initialization_exclusions(discovery),
-                    home=discovery if home else None)
-        for m in discovery["modules"].values():
+        paths = ((path for _, path in home_files(root, discovery)) if home
+                 else ordinary_files(root, discovery, root_scope))
+        copy_inputs(root, preview, paths=paths)
+        for module, m in discovery["modules"].items():
             if m["action"] not in ("excluded", "unavailable"):
-                copy_inputs(root / m["git"]["path"], preview / m["git"]["path"])
+                source = root / m["git"]["path"]
+                copy_inputs(source, preview / m["git"]["path"], paths=ordinary_files(source, discovery, module))
         # Candidate inputs live outside installed rules and may be under .rulers-work.
         for path in settings.get("inputs", []):
             source = checked_path(root, path, required=True)
             target = preview / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        root_scope = discovery["root_scope"]
         scopes = {root_scope: {"path": "", "rulers_dir": discovery["rulers_dir"]}}
         scopes.update(
             {

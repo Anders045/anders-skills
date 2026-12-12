@@ -1,24 +1,24 @@
 # AI 协作协议
 
-> Version: {{RELEASE_VERSION}}。RULERS_STATE.json 是机器权威；日常任务读取校验后的 Context。
+> Version: {{RELEASE_VERSION}}。RULERS_STATE.json 是机器权威。
 
 ## 加载顺序
 
-将 shell 变量 ROOT 设为绝对会话项目根；切换目录后保持该值。独立打开子仓库时绑定子根；主子入口同时注入时先明确有效根。以下路径均相对 ROOT。
+ROOT 固定为会话根绝对路径，独立子仓用子根。双入口先明确根。路径相对 ROOT。下文 python3 使用同一 Python 3.11+，必要时用绝对路径。
 
 执行 `python3 "$ROOT/{{RULERS_DIR}}/scripts/validate_rulers.py" --project-root "$ROOT" --rulers-dir "{{RULERS_DIR}}"` 并选择：
 
-- 已知领域和叶子：追加 `--mode load --domain NAME --rule PATH --format text`，直接使用已校验正文，无需前置 Context。选择器可重复；条件核心文件只需 `--rule core/FILE.md`。
-- 范围未知：追加 `--mode context`，按 available_domains 和相关 INDEX 确定选择，再 load。available_modules 非空时先按 module_protocol 选择模块及组合规则。
+- 已知领域和叶子直接追加 `--mode load --domain NAME --rule PATH --format text`。选择器可重复，条件核心只需 `--rule core/FILE.md`。
+- 未知时用 `--mode context` 查 available_domains。用 `--mode indexes --domain NAME` 查索引，再按任务 load 正文。available_modules 非空先按 module_protocol 选模块和组合规则。
 
-load 包含核心、有效 Profile、所选 INDEX、显式叶子及真实依赖；仅选 domain 不代表叶子已齐全。范围扩大时补选必要规则。正文中的导航不等于强制依赖。
-非零退出、非法 JSON 或 Context blocked=true 时仅诊断/恢复，并读取 `{{RULERS_DIR}}/core/HARD_CONSTRAINTS.md`、`{{RULERS_DIR}}/core/WORKFLOW.md`。成功加载后不重复手动读取；新任务、规则/画像变化或范围变化时重新校验。无关领域的 next_action/issue_count 不阻止有效范围工作；模型不从原始 State 自行授信。
+load 含核心、有效 Profile、索引、所选叶子和必读依赖。只选领域不含全部叶子。页面任务选同类设计和组件规则，业务变更选相关约束及反例。VR121 提示的事实先复核。
+非零退出、非法 JSON 或 Context blocked=true 时仅诊断/恢复，读 `{{RULERS_DIR}}/core/HARD_CONSTRAINTS.md`、`{{RULERS_DIR}}/core/WORKFLOW.md`。成功后不重复读。新任务、规则、画像或范围变化须重新校验并补选。无关领域提示不阻塞。不从原始 State 自行授信。
 
 ## 条件路由
 
 | 任务条件 | 还需加载 |
 | --- | --- |
-| 增删改、移动、合并或拆分规则 | `{{RULERS_DIR}}/core/RULER_MAINTENANCE.md` |
+| 沉淀约定、排查漏用、维护或重组规则 | `{{RULERS_DIR}}/core/RULER_MAINTENANCE.md` |
 | 权威冲突、证据与所有权 | `{{RULERS_DIR}}/core/DOC_GOVERNANCE.md` |
 {{COMMIT_POLICY_ROUTE}}
 {{COMMIT_POLICY_BLOCK}}

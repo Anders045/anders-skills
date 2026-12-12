@@ -16,6 +16,7 @@ import tempfile
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date
+from functools import cached_property
 from pathlib import Path
 
 
@@ -33,7 +34,7 @@ from rulers_lib.rule_loading import build_load_bundle, references
 from rulers_lib.transactions import atomic_replace_bytes
 from rulers_lib.validation import build_runtime_context, inspect_project
 
-from home_manifest import read_manifest
+from home_manifest import checked_origin, read_inventory, repository_url
 
 
 TASK_ID = re.compile(r"anders-[a-z]+(?:-[a-z]+)*-([0-9]{8})-[1-9][0-9]*")
@@ -562,7 +563,38 @@ def _working_tree_status(worktree):
     return {"status": status.decode("utf-8", errors="replace")}
 
 
-def _worktree_report(record, git_dir, head):
+SUMMARY_LIMIT = 20
+
+
+def _binary_size(worktree, path, revision):
+    if revision is not None:
+        # A missing destination (e.g. a deletion) has no size in that revision.
+        size = home_git(worktree, "cat-file", "-s", f"{revision}:{path}")
+        return int(size.stdout) if size.returncode == 0 else None
+    try:
+        local = checked_path(worktree, path, required=True)
+        return local.stat().st_size
+    except (ValueError, OSError):
+        return None
+
+
+def _diff_summary(output, worktree, revision):
+    # --no-renames keeps every NUL-delimited record in numstat's three-field form.
+    rows = output.split("\0")
+    if not rows[-1]:
+        rows.pop()
+    files = []
+    for row in rows[:SUMMARY_LIMIT]:
+        added, removed, path = row.split("\t", 2)
+        files.append({"path": path, "binary": added == "-",
+                      "added": None if added == "-" else int(added),
+                      "removed": None if removed == "-" else int(removed)})
+        if added == "-":
+            files[-1]["size_bytes"] = _binary_size(worktree, path, revision)
+    return {"count": len(rows), "truncated": len(rows) > SUMMARY_LIMIT, "files": files}
+
+
+def _worktree_report(record, git_dir, head, *, summary=False):
     worktree = Path(record["worktree"])
     base = record["base_commit"]
     _verify_baseline(record, worktree, head)
@@ -570,11 +602,13 @@ def _worktree_report(record, git_dir, head):
     def git_evidence(command, *args):
         return git(worktree, command, *args, text=False).decode("utf-8", errors="replace")
 
-    def diff(*args):
-        return git_evidence(
-            "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary",
+    def diff(*args, revision=None):
+        options = ("--numstat", "--no-renames", "-z") if summary else ("--binary",)
+        output = git_evidence(
+            "diff", "--no-ext-diff", "--no-textconv", "--no-color", *options,
             "--ignore-submodules=dirty", "--submodule=short", *args, "--",
         )
+        return _diff_summary(output, worktree, revision) if summary else output
 
     report = {
         **record,
@@ -582,13 +616,19 @@ def _worktree_report(record, git_dir, head):
         "head": head,
         **_working_tree_status(worktree),
         "diff": {
-            "committed": diff(base, head),
-            "staged": diff("--cached", head),
+            "committed": diff(base, head, revision=head),
+            "staged": diff("--cached", head, revision=""),
             "unstaged": None,
         },
     }
     if report["status"] is not None:
         report["diff"]["unstaged"] = diff()
+    if summary:
+        report.pop("authorization", None)
+        if report["status"] is not None:
+            lines = report["status"].splitlines(keepends=True)
+            report.update(status="".join(lines[:SUMMARY_LIMIT]), status_count=len(lines),
+                          status_truncated=len(lines) > SUMMARY_LIMIT)
     return report
 
 
@@ -630,6 +670,10 @@ class Task:
     markdown: str
     record: dict
 
+    @cached_property
+    def inventories(self):
+        return _inventory(self.original), _inventory(self.worktree)
+
 
 def _load_task(anchor, task_id):
     task_id = exact_id(task_id)
@@ -669,8 +713,17 @@ def _load_task(anchor, task_id):
 
 def _inventory(root):
     path = checked_path(root, "repos.yaml", required=True)
-    directory, repositories = read_manifest(path.read_bytes(), root)
-    return directory, {repo["path"]: repo for repo in repositories}
+    directory, base, repositories = read_inventory(path.read_bytes(), root)
+    return directory, {repo["path"]: {**repo, "expected_origin": repository_url(base, repo["path"])}
+                       for repo in repositories}
+
+
+def _verify_origin(original, project, inventories):
+    urls = {repos.get(project, {}).get("expected_origin") for _, repos in inventories} - {None}
+    if not urls:
+        return {"origin_check": "undeclared"}
+    bindings = [(url, checked_origin(original, url)) for url in sorted(urls)]
+    return {"origin_check": "verified", "origin_id": identity(bindings)}
 
 
 def _business_origin(path):
@@ -684,13 +737,14 @@ def _business_origin(path):
 
 def _attachment_review_id(task, project, scope):
     git_dir = task.git_dir.stat()
+    fields = BUSINESS_SCOPE_FIELDS + tuple(k for k in ("origin_check", "origin_id") if k in scope)
     return identity({
         "task_id": task.record["task_id"],
         "task_worktree": str(task.worktree),
         "task_git_directory": [str(task.git_dir), git_dir.st_dev, git_dir.st_ino],
         "task_base_commit": task.record["home"]["base_commit"],
         "project": project,
-        "scope": {field: scope.get(field) for field in BUSINESS_SCOPE_FIELDS},
+        "scope": {field: scope.get(field) for field in fields},
     })
 
 
@@ -713,6 +767,11 @@ def _business_layout(task, project, record):
     original = _business_path(task.original, record.get("original_root"), project)
     worktree = _business_path(task.worktree, record.get("worktree"), project)
     original_identity = _business_origin(original)
+    origin = _verify_origin(original, project, task.inventories)
+    gained_evidence = (record["state"] == "attached" and record.get("origin_check") == "undeclared"
+                       and origin["origin_check"] == "verified")
+    if "origin_check" in record and not gained_evidence and record.get("origin_id") != origin.get("origin_id"):
+        raise ValueError(f"Registered origin changed for {project}. Review the repository before continuing.")
     common = original / ".git"
     if record.get("git_common_dir") != str(common) or record.get("original_git_identity") != original_identity:
         raise ValueError(f"Business Git ownership differs from the recorded original at {common}")
@@ -729,10 +788,10 @@ def _business_layout(task, project, record):
         raise ValueError(f"Business registration contains an invalid base ref: {base_ref}")
     if record.get("review_id") != _attachment_review_id(task, project, record):
         raise ValueError(f"Business registration disagrees with its reviewed scope at {task.ledger}")
-    return original, worktree
+    return original, worktree, origin
 
 
-def _business_report(original, worktree, record, *, allow_pending=False, include_diff=True):
+def _business_report(original, worktree, record, *, allow_pending=False, include_diff=True, summary=False):
     branch = record["branch"]
     if allow_pending and record["state"] == "pending" and not _registration(original, worktree, branch):
         if worktree.exists():
@@ -748,19 +807,22 @@ def _business_report(original, worktree, record, *, allow_pending=False, include
     if not include_diff:
         _verify_baseline(record, worktree, head)
         return {**record, "git_dir": str(git_dir), "head": head}
-    return _worktree_report(record, git_dir, head)
+    return _worktree_report(record, git_dir, head, summary=summary)
 
 
-def _task_report(task):
-    home = _worktree_report(task.record["home"], task.git_dir, task.head)
+def _task_report(task, *, summary=False):
+    home = _worktree_report(task.record["home"], task.git_dir, task.head, summary=summary)
     repositories = {}
     for project, record in task.record["repositories"].items():
         try:
-            original, worktree = _business_layout(task, project, record)
-            repositories[project] = _business_report(original, worktree, record, allow_pending=True)
+            original, worktree, origin = _business_layout(task, project, record)
+            report = _business_report(original, worktree, record, allow_pending=True, summary=summary)
+            if summary:
+                report.pop("authorization", None)
+            repositories[project] = {**report, **origin}
         except (OSError, ValueError) as exc:
             repositories[project] = {"state": "blocked", "error": f"{project}: {exc}"}
-    return {
+    result = {
         "task_id": task.record["task_id"],
         "worktree": str(task.worktree),
         "branch": home["branch"],
@@ -769,10 +831,17 @@ def _task_report(task):
         "home": home,
         "repositories": repositories,
     }
+    if summary:
+        notes = LEDGER_FENCE.sub("", task.markdown)
+        match = re.search(r"(?ms)^## 任务交接[ \t]*\r?\n(.*?)(?=^#{1,2} |\Z)", notes)
+        handoff = match[1].strip() if match else ""
+        result.update(handoff=handoff[:600], handoff_truncated=len(handoff) > 600,
+                      artifact_count=len(task.record["artifacts"]))
+    return result
 
 
-def _resume(root, task_id):
-    return _task_report(_load_task(root, task_id))
+def _resume(root, task_id, *, summary=False):
+    return _task_report(_load_task(root, task_id), summary=summary)
 
 
 def _repository_ref(original, value):
@@ -807,7 +876,7 @@ def _repository_base(original, repo, start_ref, workflow_ref):
     return ref, _repository_commit(original, ref)
 
 
-def _source_report(project, root, source, ref, commit):
+def _source_report(project, root, source, ref, commit, origin):
     checkout = home_git(root, "symbolic-ref", "--quiet", "HEAD")
     if checkout.returncode not in (0, 1):
         raise ValueError(f"Cannot read the checkout ref at {root}: {checkout.stderr.strip()}")
@@ -820,7 +889,7 @@ def _source_report(project, root, source, ref, commit):
         "project": project, "source": source, "root": str(root),
         "git_common_dir": str(_common_git_dir(root)),
         "ref": ref, "commit": commit, "checkout_ref": checkout_ref, "checkout_head": checkout_head,
-        **_working_tree_status(root),
+        **_working_tree_status(root), **origin,
     }
 
 
@@ -834,13 +903,13 @@ def _select_source(anchor, task_id, project, requested_ref):
     original_home = task.original if task else anchor
     if task and project in task.record["repositories"]:
         record = task.record["repositories"][project]
-        original, worktree = _business_layout(task, project, record)
+        original, worktree, origin = _business_layout(task, project, record)
         if requested_ref is None:
             if record["state"] != "attached":
                 raise ValueError(f"Business attachment is pending in {task.ledger} for {project}")
             checkout = _business_report(original, worktree, record, include_diff=False)
             return _source_report(
-                project, worktree, "worktree", "refs/heads/" + record["branch"], checkout["head"],
+                project, worktree, "worktree", "refs/heads/" + record["branch"], checkout["head"], origin,
             )
     else:
         directory, originals = _inventory(original_home)
@@ -850,11 +919,12 @@ def _select_source(anchor, task_id, project, requested_ref):
         original = checked_path(original_home, directory + "/" + project)
         if not original.is_dir() or home_identity(original)["git_state"] == "no-git":
             raise ValueError(f"Expected an original business clone at {original}")
+        origin = _verify_origin(original, project, ((directory, originals), (directory, selected)))
         if requested_ref is None:
             ref, commit = _repository_base(original, selected[project], None, None)
-            return _source_report(project, original, "commit", ref, commit)
+            return _source_report(project, original, "commit", ref, commit, origin)
     ref = _repository_ref(original, requested_ref)
-    return _source_report(project, original, "commit", ref, _repository_commit(original, ref))
+    return _source_report(project, original, "commit", ref, _repository_commit(original, ref), origin)
 
 
 def _check_delivery_branch(project, branch, *repo_entries):
@@ -870,13 +940,13 @@ def _check_delivery_branch(project, branch, *repo_entries):
 
 
 def _attach_proposal(task, project, args):
-    original_sources, original_repos = _inventory(task.original)
-    _, task_repos = _inventory(task.worktree)
+    (original_sources, original_repos), (_, task_repos) = task.inventories
     if project not in original_repos or project not in task_repos:
         raise ValueError(f"Exact project {project!r} must be registered in the original and task repos.yaml")
     original = checked_path(task.original, original_sources + "/" + project)
     worktree = checked_path(task.worktree, "sources/" + project)
     original_identity = _business_origin(original)
+    origin = _verify_origin(original, project, task.inventories)
     branch = _branch_name(original, args.branch or task.record["task_id"])
     _check_delivery_branch(project, branch, original_repos[project], task_repos[project])
     _attach_target(task, worktree)
@@ -885,6 +955,7 @@ def _attach_proposal(task, project, args):
         raise ValueError(f"Business branch {branch} already exists without a task registration in {original}")
     ref, commit = _repository_base(original, task_repos[project], args.start_ref, args.workflow_ref)
     scope = {
+        **origin,
         "original_root": str(original), "worktree": str(worktree),
         "branch": branch, "git_common_dir": str(original / ".git"),
         "original_git_identity": original_identity,
@@ -1027,10 +1098,10 @@ def _attach(task_root, task_id, project, args):
     task = _load_task(task_root, task_id)
     record = task.record["repositories"].get(project)
     if record is not None:
-        original, worktree = _business_layout(task, project, record)
+        original, worktree, origin = _business_layout(task, project, record)
         _registered_selection(original, record, args)
         if record["state"] == "attached":
-            return {"operation": "reused", **_business_report(original, worktree, record)}
+            return {"operation": "reused", **_business_report(original, worktree, record), **origin}
         if args.preview:
             return _business_report(original, worktree, record, allow_pending=True)
     else:
@@ -1048,10 +1119,10 @@ def _attach(task_root, task_id, project, args):
             record = {**proposal, "state": "pending", "authorization": authorization}
             task.record["repositories"][project] = record
             _save_ledger(task)
-        original, worktree = _business_layout(task, project, record)
+        original, worktree, origin = _business_layout(task, project, record)
         _registered_selection(original, record, args)
         if record["state"] == "attached":
-            return {"operation": "reused", **_business_report(original, worktree, record)}
+            return {"operation": "reused", **_business_report(original, worktree, record), **origin}
         approval = record.get("authorization")
         if (not isinstance(approval, dict) or any(
             not isinstance(approval.get(key), str) or not approval[key].strip()
@@ -1172,6 +1243,7 @@ def main():
     resume = commands.add_parser("resume", help="Verify an existing task without changing Git or the ledger")
     resume.add_argument("--home-root", type=Path, default=INSTALLED_HOME)
     resume.add_argument("--task-id", required=True)
+    resume.add_argument("--summary", action="store_true", help="Show handoff and bounded file lists without patches")
     source = commands.add_parser("source", help="Report where to read one project's work files or fixed commit")
     source.add_argument("--home-root", type=Path, default=INSTALLED_HOME)
     source.add_argument("--task-id")
@@ -1195,7 +1267,7 @@ def main():
         if args.command == "start":
             result = start(root, args.task_id, args.base, args.approved_by, args.evidence)
         elif args.command == "resume":
-            result = _resume(root, args.task_id)
+            result = _resume(root, args.task_id, summary=args.summary)
         elif args.command == "source":
             result = _select_source(root, args.task_id, args.project, args.ref)
         else:

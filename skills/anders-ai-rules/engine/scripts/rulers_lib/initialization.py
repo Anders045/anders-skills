@@ -17,7 +17,7 @@ from .initialization_home import (
     initialization_layout, normalize_home_scope, read_home_scope,
 )
 
-INITIALIZATION_PLAN_SCHEMA_VERSION = 1
+INITIALIZATION_PLAN_SCHEMA_VERSION = 2
 
 
 def choose_rulers_dir(root, explicit=None):
@@ -197,22 +197,15 @@ def dispatch_initialization(args, *, skill_root):
     review_path = checked_path(
         Path(plan["project_root"]), relative.removesuffix(".json") + ".review.md"
     )
-    review_text = review_markdown(plan)
-    if plan["mode"] == "home":
-        review_bytes = review_text.encode("utf-8")
-        if content_hash(review_bytes) != plan["review_sha256"]:
-            raise ValueError("Home review inputs changed during planning; replan")
-        if review_path.exists():
-            if not review_path.is_file() or review_path.read_bytes() != review_bytes:
-                raise ValueError("Review output changed; choose a new output path")
-        else:
-            with review_path.open("xb") as report:
-                report.write(review_bytes)
-    else:
-        if review_path.exists() and review_path.read_text() != review_text:
+    review_bytes = review_markdown(plan).encode("utf-8")
+    if content_hash(review_bytes) != plan["review_sha256"]:
+        raise ValueError("Review inputs changed during planning; replan")
+    if review_path.exists():
+        if not review_path.is_file() or review_path.read_bytes() != review_bytes:
             raise ValueError("Review output changed; choose a new output path")
-        if not review_path.exists():
-            review_path.write_text(review_text)
+    else:
+        with review_path.open("xb") as report:
+            report.write(review_bytes)
     summary = {
         "mode": plan["mode"],
         "status": plan["status"],
@@ -312,6 +305,43 @@ def candidate_settings(root, candidates, policy):
     settings["inputs"] = sorted(inputs)
     settings["policy"] = policy
     return settings
+
+
+def referenced_inputs(root, discovery, settings):
+    """Keep both installed and proposed evidence pinned through recovery."""
+    from .reconcile import observed_files
+
+    kept = set()
+    for name, scope in [(discovery["root_scope"], discovery), *discovery["modules"].items()]:
+        if scope.get("action") in ("excluded", "unavailable"):
+            continue
+        main = name == discovery["root_scope"]
+        project = root if main else root / scope["git"]["path"]
+        rules = checked_path(project, scope["rulers_dir"])
+        candidate = settings.get("projects", {}).get(name, {})
+        references = set()
+        inputs = {"profile": "PROJECT_PROFILE.md"}
+        if not main:
+            inputs["export_manifest"] = scope["manifest"]
+        for key, installed in inputs.items():
+            sources = [checked_path(rules, installed)]
+            if key in candidate:
+                sources.append(checked_path(root, candidate[key], required=True))
+            for source in sources:
+                if not source.is_file():
+                    continue
+                try:
+                    if key == "profile":
+                        references.update(path for _, path, _ in observed_files(source.read_text(encoding="utf-8")))
+                    else:
+                        evidence = read_json(source).get("evidence", [])
+                        if isinstance(evidence, list):
+                            references.update(path for path in evidence if isinstance(path, str))
+                except ValueError:
+                    # Legacy formats may lack structured evidence. Keep all inputs.
+                    return None
+        kept.update((project.relative_to(root) / path).as_posix() for path in references)
+    return sorted(kept)
 
 
 def input_scopes(root, discovery):
@@ -427,6 +457,8 @@ def build_review_plan(
         *discovery["modules"],
     }:
         raise ValueError("Candidate project is not in this workspace")
+    if discovery["mode"] != "home":
+        discovery["referenced_inputs"] = referenced_inputs(root, discovery, settings)
     scopes = input_scopes(root, discovery)
     input_paths = set(settings["inputs"])
     if discovery["mode"] == "home":
@@ -483,10 +515,8 @@ def build_review_plan(
         if any(p.get("kind") != "unavailable" for p in pending)
         else "noop",
     }
-    if discovery["mode"] == "home":
-        from .initialization_review import review_markdown
-
-        plan["review_sha256"] = content_hash(review_markdown(plan).encode("utf-8"))
+    from .initialization_review import review_markdown
+    plan["review_sha256"] = content_hash(review_markdown(plan).encode("utf-8"))
     plan["digest"] = identity(plan)
     return plan
 
@@ -509,14 +539,14 @@ def apply_initialization(plan, *, skill_root, reviewed_by="", evidence="", plan_
         raise ValueError("Initialization implementation changed; replan")
     root = Path(plan["project_root"])
     if plan["mode"] == "home":
-        from .initialization_review import verify_home_review
         from .plans import _tree_fingerprint
 
         if plan["engine_script_template_fingerprint"] != _tree_fingerprint(skill_root):
             raise ValueError("Home initialization scripts or templates changed; replan")
         if home_identity(root) != plan["home_identity"]:
             raise ValueError("Home target directory or Git identity changed; replan")
-        verify_home_review(plan, plan_path)
+    from .initialization_review import verify_review
+    verify_review(plan, plan_path)
     verify_current_initialization_scope(plan, root)
     if plan["status"] == "preparation":
         raise ValueError("Prepare the listed candidates before applying")

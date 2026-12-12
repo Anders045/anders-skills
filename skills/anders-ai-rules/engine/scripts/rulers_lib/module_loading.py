@@ -9,7 +9,7 @@ from .module_rendering import storage_prefix
 from .module_exports import read_export_snapshot
 from .rule_loading import build_load_bundle, references, resolve_reference
 from .reconcile import select_profile_sections
-from .validation import build_runtime_context, BUDGETS
+from .validation import build_runtime_context, BUDGETS, evidence_warnings
 
 
 MODULE_PROTOCOL = (
@@ -94,6 +94,7 @@ def module_context(inspection, *, names=(), domains=(), workspace_domains=()):
 
 def module_bundle(inspection, *, names, domains=(), rules=(), workspace_domains=(), workspace_rules=()):
     base = build_load_bundle(inspection,domains=workspace_domains,rules=workspace_rules)
+    warnings = list(base["warnings"])
     contents = [base["content"]]
     files = list(base["files"])
     available = []
@@ -141,6 +142,8 @@ def module_bundle(inspection, *, names, domains=(), rules=(), workspace_domains=
         profile_path = prefix+"/PROFILE.md"
         profile_scopes = {"core", *chosen}
         profile_scopes.update(rule_domains[path] for path in seen)
+        warnings.extend(evidence_warnings(inspection.layout.project_root, snapshot["profile"],
+                                          profile_scopes, module_path=record["source"]["path"]))
         profile = select_profile_sections(snapshot["profile"], scopes=profile_scopes, always_sections=["项目身份"])
         contents.append(f"<!-- {profile_path} -->\n{profile}");files.append(profile_path)
         available.extend(name+":"+path for path,rule in snapshot["rules"].items() if rule["domain"] in chosen)
@@ -152,4 +155,5 @@ def module_bundle(inspection, *, names, domains=(), rules=(), workspace_domains=
     content = "\n\n".join(contents)
     size = len(content.encode("utf-8"))
     return {"files":files,"available_rules":available,"commands":commands,"content":content,
+            "warnings":warnings,
             "bytes":size,"within_budget":size<=BUDGETS["fixed_chain_bytes"]}

@@ -6,6 +6,8 @@ description: >
   rulers, reconciling project decisions and evidence, and upgrading or repairing an
   installation. Initialization automatically discovers direct Git submodules; also use
   for explicit module export, sync and workspace adjustments.
+  Also use for "以后都按这个设计做", "把这次的样式沉淀下来", "记住这个业务约束",
+  auditing stale or verbose project rules, and diagnosing why a rule was missed.
   Delegate explicit Anders Home Repo initialization or adoption to anders-home-repo-init.
   Ordinary feature coding and standalone prose editing are outside scope.
 metadata:
@@ -32,6 +34,7 @@ metadata:
 | --- | --- |
 | 初始化／再次初始化 | `engine/references/initialization.md`，缺少候选时再读 `engine/references/discovery.md`、`engine/references/generation.md` |
 | 新增、修改、删除、移动、合并或拆分 ruler | `engine/references/maintenance.md` |
+| 沉淀页面风格、业务约束，修正后续任务没遵守的规则，精简示例 | `engine/references/rule-quality.md` 和 `engine/references/maintenance.md` |
 | 项目事实或批准决定变化 | `engine/references/incremental.md` |
 | 恢复、升级、修复 | `engine/references/lifecycle.md` |
 | 旧版无 State 安装迁移 | `engine/references/migration-v1.md` |
@@ -65,6 +68,11 @@ python3 engine/scripts/rulers_init.py init-apply --plan <PLAN_JSON> \
 无需等待代码存在；未决内容不冒充事实。底层单项目 plan/apply 仍用于明确的生命周期维护。
 
 ## 维护与验证
+
+用户可以只指出一次改动、一个页面、一个反例或一项决定。由 Agent 定位依据、所属领域和现有规则，
+无需用户先指定文件或命令。仅本次试验不入规则。意图不清时只确认会影响后续任务的范围。
+已有领域用 `rules-draft` 取完整草稿，首次接入用 `init-plan`。提审时用下一次任务举例，
+说明以后什么会沿用、什么仍可自由选择。应用后核对代表任务与不应受影响的相邻任务。
 
 规则内容用 rules-plan/rules-apply，按 `engine/references/maintenance.md` 准备并审阅实际差异。
 画像变化使用 reconcile，按 `engine/references/incremental.md` 核对证据和受影响范围。

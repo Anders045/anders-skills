@@ -12,10 +12,17 @@ description: Use in an Anders Home Repo when an authorized task is ready for a t
 用户只给出完整 Anders 任务号时，从当前原 Home 或任务 Home 根运行续做命令。也可以通过 `--home-root` 指定原 Home 的绝对路径。
 
 ```bash
-python3 -B .agents/skills/anders-start/scripts/anders_start.py resume --task-id "<EXACT_TASK_ID>"
+python3 -B .agents/skills/anders-start/scripts/anders_start.py resume --task-id "<EXACT_TASK_ID>" --summary
 ```
 
-读取返回的 `ledger`、`home` 和 `repositories`。查看实际工作树、共用 Git 目录、分支、基线、HEAD、状态和差异。差异分为基线到 HEAD、已暂存和未暂存，未跟踪文件列在状态里。子模块的工作文件在各自 Git 根检查。工作文件状态或差异需执行外部 Git 过滤器时，对应字段为 `null`，`working_tree_evidence` 给出原因。此时按已读取的 Git 身份及已提交、已暂存差异报告，工作文件状态保留待查。登记不完整或实际 Git 不一致时，报告具体路径和原因，暂停依赖该工作树的写入。缺任务号时请用户给出完整 ID。
+先看 `handoff` 的人工笔记和 `ledger` 路径，再按 `home`、`repositories` 核实工作树、分支、基线、HEAD 与状态。
+摘要分别列出基线以来、已暂存、未暂存的文件，每组及状态各列前 20 项。二进制仅标类型和目标大小，删除或不可用时大小为 null。
+`truncated` 或 `status_truncated` 为真时继续查所需路径。按仓、按文件查看差异，确需所有补丁时去掉 `--summary`。
+未跟踪文件见状态，子模块单独核查。外部 Git 过滤器导致工作文件信息为 `null` 时，按 `working_tree_evidence` 说明缺口。
+登记不完整或来源冲突时，报告路径和原因，暂停该仓写入。缺任务号时请用户给出完整 ID。
+
+用户要求保存进度时，在 `task.md` 的 JSON 围栏外维护一节 `## 任务交接`，简记目标、已验证结论、未决项与下一步。
+摘要最多显示 600 字符，`handoff_truncated` 时回读原文。笔记不替代 Git 证据和本次授权。
 
 ## 开工
 

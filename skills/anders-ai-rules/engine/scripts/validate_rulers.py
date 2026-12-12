@@ -6,6 +6,10 @@ import json
 import sys
 from pathlib import Path
 
+if sys.version_info < (3, 11):
+    sys.exit("需要 Python 3.11 或更高版本。请用已确认的解释器绝对路径重新运行本命令。")
+sys.dont_write_bytecode = True
+
 from rulers_lib.validation import (
     build_runtime_context,
     inspect_project,
@@ -17,7 +21,7 @@ from rulers_lib.validation import (
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate ai-rulers templates or runtime files.")
-    parser.add_argument("--mode", choices=("template", "candidate", "runtime", "context", "load"), required=True)
+    parser.add_argument("--mode", choices=("template", "candidate", "runtime", "context", "indexes", "load"), required=True)
     parser.add_argument("--project-root", default=".")
     parser.add_argument("--rulers-dir", default="documents/rulers")
     parser.add_argument("--format", choices=("text", "json"), default="text")
@@ -27,28 +31,41 @@ def main() -> int:
     parser.add_argument("--workspace-domain", action="append", default=[])
     parser.add_argument("--workspace-rule", action="append", default=[])
     args = parser.parse_args()
+    indexes = args.mode == "indexes"
+    if indexes and (not args.domains or args.modules or args.rule):
+        parser.error("--mode indexes requires --domain NAME without --module or --rule")
     if (args.workspace_domain or args.workspace_rule) and not args.modules:
         parser.error("Workspace selectors require --module; use --domain/--rule for standalone projects")
 
     if args.mode == "template":
         engine_root = Path(__file__).resolve().parents[1]
         issues = validate_template(engine_root)
-    elif args.mode in {"context", "load"}:
+    elif args.mode in {"context", "indexes", "load"}:
         try:
             inspection = inspect_project(
                 project_root=Path(args.project_root),
                 rulers_dir=args.rulers_dir,
             )
-            if args.mode == "load":
+            if args.mode in {"indexes", "load"}:
                 from rulers_lib.rule_loading import build_load_bundle
                 if args.modules:
                     from rulers_lib.module_loading import module_bundle
                     bundle = module_bundle(inspection,names=args.modules,domains=args.domains,rules=args.rule,
                         workspace_domains=args.workspace_domain,workspace_rules=args.workspace_rule)
                 else:
-                    bundle = build_load_bundle(inspection, domains=args.domains, rules=args.rule)
+                    bundle = build_load_bundle(inspection, domains=args.domains, rules=args.rule, indexes=indexes)
                 if not bundle["within_budget"]:
-                    raise ValueError("Selected rules exceed load budget; narrow domain/rule selection")
+                    hint = "use --mode load and follow the domain INDEX" if indexes else "narrow domain/rule selection"
+                    raise ValueError(f"Selected rules exceed load budget; {hint}")
+                if indexes:
+                    bundle["navigation_only"] = True
+                warnings = bundle.pop("warnings")
+                if warnings:
+                    if args.format == "json":
+                        bundle["warnings"] = [issue.to_dict() for issue in warnings]
+                    else:
+                        for issue in warnings:
+                            print(f"[{issue.code}] {issue.scope} {issue.path} · {issue.message}", file=sys.stderr)
                 print(bundle["content"] if args.format == "text" else json.dumps({k:v for k,v in bundle.items() if k != "content"}, ensure_ascii=False))
                 return 0
             if args.modules or (inspection.state or {}).get("modules"):

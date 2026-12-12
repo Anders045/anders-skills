@@ -92,3 +92,39 @@ def read_inventory(content: bytes, root: Path) -> tuple[str, str | None, list[di
                 or home_git(root, "check-ref-format", "refs/heads/" + value).returncode):
                 raise ValueError(f"repos.yaml {project} requires a confirmed {field}")
     return source_root, base_url, data["repositories"]
+
+
+def repository_url(base, project):
+    return f"{base.rstrip('/')}/{project}.git" if base else None
+
+
+def _local_value(path, *args):
+    result = home_git(path, *args)
+    if result.returncode:
+        raise ValueError("无法核对清单和 origin，请检查本地 Git 配置")
+    return result.stdout.removesuffix("\n")
+
+
+def effective_url(path, declared):
+    url = _local_value(path, "ls-remote", "--get-url", declared)
+    if not url or not url.isprintable():
+        raise ValueError("Git 的实际远端地址无效")
+    scp_address = "://" not in url and re.fullmatch(r"(?:[\w.-]+@)?(?:[\w.-]+|\[[0-9A-Fa-f:]+\]):[^:]+", url)
+    if Path(url).is_absolute() or scp_address:
+        return url
+    parsed = urlsplit(url)
+    if (parsed.scheme not in {"file", "http", "https", "ssh"}
+            or not (parsed.hostname or parsed.scheme == "file" and parsed.path.startswith("/"))
+            or parsed.password is not None or parsed.query or parsed.fragment
+            or (parsed.scheme != "ssh" and parsed.username is not None)):
+        raise ValueError("Git URL 重写结果含凭据或使用了未支持的地址格式")
+    return url
+
+
+def checked_origin(path, expected):
+    if expected is None:
+        raise ValueError("清单缺少可核对的克隆地址")
+    url = effective_url(path, expected)
+    if _local_value(path, "remote", "get-url", "origin") != url:
+        raise ValueError("origin 与清单的实际克隆地址不符")
+    return url

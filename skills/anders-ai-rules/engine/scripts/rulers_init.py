@@ -106,6 +106,10 @@ def main() -> int:
     activate_domain_parser.add_argument("--evidence", required=True)
     activate_domain_parser.add_argument("--reviewed-at")
 
+    draft = subparsers.add_parser("rules-draft", help="Prepare a complete, isolated copy of an adopted domain")
+    draft.add_argument("--project-root", default=".")
+    draft.add_argument("--rulers-dir", default="documents/rulers")
+    draft.add_argument("--domain", required=True)
     rules_plan_parser = subparsers.add_parser("rules-plan")
     rules_plan_parser.add_argument("--project-root", default=".")
     rules_plan_parser.add_argument("--rulers-dir", default="documents/rulers")
@@ -172,6 +176,10 @@ def main() -> int:
                 Path(args.plan).resolve(), skill_root=ENGINE_ROOT, project_root=project,
                 reviewed_by=args.reviewed_by, evidence=args.evidence, reviewed_at=args.reviewed_at,
             ), ensure_ascii=False))
+        elif args.command == "rules-draft":
+            from rulers_lib.rule_maintenance import prepare_rule_draft
+            print(json.dumps(prepare_rule_draft(skill_root=ENGINE_ROOT, project_root=Path(args.project_root),
+                rulers_dir=args.rulers_dir, domain=args.domain), ensure_ascii=False))
         elif args.command == "rules-plan":
             from rulers_lib.rule_maintenance import plan_rules_change
             from rulers_lib.paths import resolve_safe_child
@@ -187,6 +195,7 @@ def main() -> int:
             output.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
             summary = {key:plan[key] for key in ("added", "deleted", "modified", "reason", "sha256",
                 "activation_scope", "affected_domains", "supersedes")}
+            summary["example_lines"] = sum(plan["content_review"]["example_lines"].values())
             summary["readiness_input"] = ({key:plan["readiness_input"][key] for key in ("path", "sha256")}
                 if plan["readiness_input"] else None)
             print(json.dumps(summary, ensure_ascii=False))

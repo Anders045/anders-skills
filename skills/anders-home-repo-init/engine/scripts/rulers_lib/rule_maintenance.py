@@ -3,16 +3,17 @@ from __future__ import annotations
 
 import copy
 import difflib
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .domains import (load_domain_registry, expand_reverse_dependencies, effective_domain_configs,
                       effective_dependency_configs, nested_domain_dirs)
 from .domain_lifecycle import prepare_domain_activation
-from .module_contracts import checked_path, read_json, identity, file_identity
+from .module_contracts import checked_path, read_json, identity, file_identity, content_hash
 from .paths import resolve_layout
 from .plans import _tree_fingerprint
-from .review_rules import review_rules_fingerprint
+from .review_rules import content_review, review_rules_fingerprint
 from .state import read_state, state_json, file_sha256
 from .mutations import mutation, CURRENT_ID
 from .transactions import (ReplaceAction, DeleteAction, inspect_incomplete_transaction,
@@ -99,6 +100,49 @@ def _project_state(state, plan):
     return result
 
 
+def prepare_rule_draft(*, skill_root, project_root, rulers_dir, domain):
+    """Copy the entire adopted domain, never its independently managed children."""
+    layout = resolve_layout(project_root, rulers_dir)
+    registry = load_domain_registry(skill_root)
+    if domain not in registry or domain == "core":
+        raise ValueError("Choose a registered project domain. Core uses template upgrade.")
+    inspection = inspect_project(project_root=layout.project_root, rulers_dir=layout.rulers_dir)
+    state = inspection.state or {}
+    config = state.get("domains", {}).get(domain, {})
+    if not config.get("required_files") or config.get("retired"):
+        raise ValueError(f"Use init-plan to prepare {domain} before maintenance")
+    if (inspection.global_blocked or not inspection.profile_valid or domain in inspection.invalid_domains
+            or state.get("profile", {}).get("status") != "reviewed"):
+        raise ValueError("Check runtime and resolve drift before preparing a rule draft")
+    declared = effective_domain_configs(registry, state)
+    target = checked_path(layout.rulers_root, declared[domain]["target_dir"])
+    owned = _files(target, excluded_dirs=nested_domain_dirs(domain, declared))
+    if set(owned) != set(config["required_files"]) or "INDEX.md" not in owned:
+        raise ValueError("Domain files differ from the adopted inventory. Review unregistered or missing files.")
+    files = {}
+    for name in owned:
+        source = checked_path(target, name, required=True)
+        key = source.relative_to(layout.project_root).as_posix()
+        files[name] = source.read_bytes()
+        if content_hash(files[name]) != state["managed_files"].get(key, {}).get("rendered_sha256"):
+            raise ValueError(f"Review drift in {key} before preparing a draft")
+    work = checked_path(layout.project_root, ".rulers-work")
+    if work == layout.rulers_root or work in layout.rulers_root.parents:
+        raise ValueError("Draft directory overlaps installed rules")
+    work.mkdir(exist_ok=True)
+    draft = Path(tempfile.mkdtemp(prefix=f"draft-{domain}-", dir=work)) / "candidate"
+    for name, data in files.items():
+        output = checked_path(draft, name)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("xb") as stream:
+            stream.write(data)
+    relative = draft.relative_to(layout.project_root)
+    return {"domain": domain, "candidate_dir": relative.as_posix(),
+            "suggested_plan": (relative.parent / "plan.json").as_posix(),
+            "target_dir": target.relative_to(layout.project_root).as_posix(),
+            "files": sorted(files)}
+
+
 def plan_rules_change(*, skill_root: Path, project_root: Path, rulers_dir: str,
                       domain: str, candidate_dir: str, reason: str,
                       activate_on_apply: bool = False, readiness_source: str | None = None) -> dict:
@@ -127,8 +171,11 @@ def plan_rules_change(*, skill_root: Path, project_root: Path, rulers_dir: str,
     if "INDEX.md" not in desired:
         raise ValueError("Domain candidate needs INDEX.md")
     texts = {}
+    sizes = {}
     for name in desired:
-        text = (candidate / name).read_text(encoding="utf-8")
+        raw = (candidate / name).read_bytes()
+        sizes[name] = len(raw)
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         if "AI_FILL" in text or "{{RULERS_DIR}}" in text or validate_rule_metadata_text(text, name):
             raise ValueError(f"Incomplete rule candidate: {name}")
         texts[f"{layout.rulers_dir}/{config['target_dir']}/{name}"] = text
@@ -183,10 +230,12 @@ def plan_rules_change(*, skill_root: Path, project_root: Path, rulers_dir: str,
                 if state.get("domains", {}).get(name, {}).get("level", 0) < 2
                 or state["domains"][name].get("review_status") != "reviewed"))
         result["supersedes"]["impact"] = "替换旧待激活计划的恢复依据；已批准采纳内容保留，不自动激活或回滚旧范围"
+    prefix = f"{layout.rulers_dir}/{config['target_dir']}/"
+    result["content_review"] = content_review(result, texts, sizes, prefix)
     result["patch"] = "".join(
         "".join(difflib.unified_diff(
             (target / name).read_text(encoding="utf-8").splitlines(keepends=True) if name in old else [],
-            (candidate / name).read_text(encoding="utf-8").splitlines(keepends=True) if name in desired else [],
+            texts[prefix + name].splitlines(keepends=True) if name in desired else [],
             fromfile=f"{config['target_dir']}/{name}", tofile=f"candidate/{name}"))
         for name in sorted(set(result["added"] + result["deleted"] + result["modified"])))
     result["sha256"] = _digest(result)

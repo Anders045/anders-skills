@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -569,11 +570,54 @@ def _effective_phase_and_action(inspection: ProjectInspection) -> tuple[str, str
     return "runtime_ready", "none"
 
 
+def profile_warnings(inspection, scopes=None):
+    """Missing local support is a review cue, never a change in approval."""
+    state = inspection.state or {}
+    if (inspection.global_blocked or not inspection.profile_valid
+            or (state.get("profile") or {}).get("status") != "reviewed"):
+        return []
+    try:
+        text = (inspection.layout.rulers_root / "PROJECT_PROFILE.md").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return []
+    return evidence_warnings(inspection.layout.project_root, text, scopes)
+
+
+def evidence_warnings(root, text, scopes, *, module_path=""):
+    from .reconcile import observed_files
+
+    warnings = []
+    try:
+        references = list(observed_files(text))
+    except ValueError:
+        # Legacy profile formats remain subject to the usual profile validation.
+        return []
+    for line, relative, domains in references:
+        selected = [name for name in domains if scopes is None or name in scopes]
+        if not selected:
+            continue
+        path = root / module_path
+        for part in Path(relative).parts:
+            path /= part
+            if path.is_symlink():
+                break
+        else:
+            if path.is_file():
+                continue
+        for name in selected:
+            warnings.append(ValidationIssue(
+                "VR121", f"PROJECT_PROFILE.md 第 {line} 行的本地依据无法核实，请复核该事实再使用",
+                (Path(module_path) / relative).as_posix(), severity="warning", scope=name,
+            ))
+    return warnings
+
+
 def build_runtime_context(
     inspection: ProjectInspection,
     *,
     requested_domains: Sequence[str] = (),
     skill_root: Path | None = None,
+    for_load: bool = False,
 ) -> dict[str, Any]:
     """Build compact runtime context from inspection results."""
     state = inspection.state
@@ -633,20 +677,21 @@ def build_runtime_context(
         f"{rulers_dir}/core/WORKFLOW.md",
     ]
 
-    context_issues = [issue.context_dict() for issue in inspection.issues]
+    warnings = [] if for_load else profile_warnings(inspection, profile_scopes if requested_domains else None)
+    context_issues = [issue.context_dict() for issue in (*inspection.issues, *warnings)]
 
     details_command = None
-    if next_action != "none":
-        details_command = (
-            f"python3 {shlex.quote(str(layout.rulers_root / 'scripts/validate_rulers.py'))}"
-            f" --mode runtime --project-root {shlex.quote(str(layout.project_root))}"
-            f" --rulers-dir {shlex.quote(rulers_dir)} --format json"
-        )
+    if next_action != "none" or warnings:
+        details_command = shlex.join([
+            sys.executable, str(layout.rulers_root / "scripts/validate_rulers.py"),
+            "--mode", "runtime", "--project-root", str(layout.project_root),
+            "--rulers-dir", rulers_dir, "--format", "json",
+        ])
 
     context: dict[str, Any] = {
         "context_schema_version": _CONTEXT_SCHEMA_VERSION,
         "blocked": inspection.global_blocked or not inspection.profile_valid or profile_status != "reviewed" or bool(unavailable),
-        "issue_count": len(inspection.issues),
+        "issue_count": len(context_issues),
         "phase": phase,
         "profile": {
             "status": profile_status,
@@ -763,6 +808,7 @@ def validate_project(
     inspection = inspect_project(project_root=project_root, rulers_dir=rulers_dir)
     issues = list(inspection.issues)
     if mode == "runtime" and inspection.state is not None:
+        issues.extend(profile_warnings(inspection))
         state = inspection.state
         if state.get("phase") != "runtime_ready" or (state.get("profile") or {}).get("status") != "reviewed":
             if not any(issue.code == "VR012" for issue in issues):
