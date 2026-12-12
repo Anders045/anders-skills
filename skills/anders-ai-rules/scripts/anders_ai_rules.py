@@ -29,7 +29,7 @@ def main():
     else:
         script = entry / "engine/scripts/rulers_init.py"
         if arguments in ([], ["-h"], ["--help"]):
-            print("For a Home Repo, use: ads_ai_rules.py home {init-plan,init-apply} ...", flush=True)
+            print("For a Home Repo, use: anders_ai_rules.py home {init-plan,init-apply} ...", flush=True)
     return subprocess.run([sys.executable, "-B", str(script), *arguments]).returncode
 
 

@@ -11,23 +11,27 @@ from .module_contracts import checked_path, content_hash, file_identity, read_js
 from .paths import resolve_layout
 
 
-HOME_TARGETS = frozenset({
+HOME_WORKFLOW = "docs/anders-home-repo-workflow.md"
+HOME_START_DIR = ".agents/skills/anders-start"
+HOME_START_SKILL = f"{HOME_START_DIR}/SKILL.md"
+HOME_START_SCRIPT = f"{HOME_START_DIR}/scripts/anders_start.py"
+HOME_MANIFEST_READER = f"{HOME_START_DIR}/scripts/home_manifest.py"
+HOME_DATA_DIR = ".anders-home-repo"
+HOME_CACHE = f"{HOME_DATA_DIR}/cache"
+
+# Installation, task checkout and active-worktree comparison share these paths.
+HOME_TASK_FILES = frozenset({HOME_WORKFLOW, HOME_START_SKILL, HOME_START_SCRIPT, HOME_MANIFEST_READER})
+HOME_TARGETS = HOME_TASK_FILES | {
     "README.md",
     "AGENTS.md",
     ".gitignore",
     "repos.yaml",
-    "docs/ads-home-repo-workflow.md",
     "scripts/home_repos.py",
     "scripts/home_repos_openidea.py",
-    ".agents/skills/ads-start/SKILL.md",
-    ".agents/skills/ads-start/scripts/ads_start.py",
-    ".agents/skills/ads-start/scripts/home_manifest.py",
-})
-HOME_LOCAL_ROOTS = (".rulers-work", ".codegraph", ".ads-home-repo/cache")
+}
+HOME_LOCAL_ROOTS = (".rulers-work", ".codegraph", HOME_CACHE)
 HOME_FIXED_FILES = HOME_TARGETS | {"CLAUDE.md", "CHANGELOG.md", ".gitmodules"}
-HOME_ACTIVITY_FILES = {"AGENTS.md", "CLAUDE.md"} | frozenset(
-    path for path in HOME_TARGETS if path.startswith(("docs/", ".agents/skills/ads-start/"))
-)
+HOME_ACTIVITY_FILES = HOME_TASK_FILES | {"AGENTS.md", "CLAUDE.md"}
 RULE_CACHE_DIRECTORIES = frozenset({".codegraph", "__pycache__", "node_modules", ".venv"})
 GIT_LOCATION_VARS = {
     "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",

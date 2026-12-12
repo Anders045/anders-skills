@@ -6,7 +6,7 @@ description: >
   rulers, reconciling project decisions and evidence, and upgrading or repairing an
   installation. Initialization automatically discovers direct Git submodules; also use
   for explicit module export, sync and workspace adjustments.
-  Delegate explicit ADS Home Repo initialization or adoption to anders-home-repo-init.
+  Delegate explicit Anders Home Repo initialization or adoption to anders-home-repo-init.
   Ordinary feature coding and standalone prose editing are outside scope.
 metadata:
   runtime: Python 3.11+ on macOS/Linux; Windows requires WSL. No third-party runtime dependencies.
@@ -41,8 +41,8 @@ metadata:
 
 ## 默认初始化
 
-明确的新建或接管 ADS Home Repo 请求只交给已安装的 `anders-home-repo-init`。同一 Skill 目录的命令是
-`python3 scripts/ads_ai_rules.py home init-plan --project-root <HOME_ROOT>`。从其他发现目录安装
+明确的新建或接管 Anders Home Repo 请求只交给已安装的 `anders-home-repo-init`。同一 Skill 目录的命令是
+`python3 scripts/anders_ai_rules.py home init-plan --project-root <HOME_ROOT>`。从其他发现目录安装
 时直接使用该 Home Skill 的入口。委派前检查 Home 的本地引擎。源码验证在临时 Home Skill
 目录中装配共用引擎。缺少 Home Skill 时提示安装，等待用户选择。普通项目使用下列流程。
 

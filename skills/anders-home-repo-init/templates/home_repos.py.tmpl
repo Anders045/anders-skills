@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preview and maintain original business clones in an ADS Home Repo."""
+"""Preview and maintain original business clones in an Anders Home Repo."""
 from __future__ import annotations
 
 import argparse
@@ -19,19 +19,22 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 RULERS_DIR = {{RULERS_DIR_LITERAL}}
-sys.path[:0] = [str(ROOT / RULERS_DIR / "scripts"), str(ROOT / ".agents/skills/ads-start/scripts")]
+sys.path.insert(0, str(ROOT / RULERS_DIR / "scripts"))
 
-from home_manifest import read_inventory
 from rulers_lib.initialization_home import (
-    GIT_LOCATION_VARS, checked_home_path, home_git, home_identity, home_index, home_paths_overlap,
-    validate_home_paths,
+    GIT_LOCATION_VARS, HOME_CACHE, HOME_START_DIR, checked_home_path, home_git, home_identity,
+    home_index, home_paths_overlap, validate_home_paths,
 )
 from rulers_lib.module_contracts import content_hash, identity, json_bytes
 from rulers_lib.paths import resolve_layout
 from rulers_lib.transactions import atomic_replace_bytes, maintenance_lock
 
 
-STATE = ".ads-home-repo/cache/home-repos.json"
+sys.path.insert(1, str(ROOT / HOME_START_DIR / "scripts"))
+from home_manifest import read_inventory
+
+
+STATE = f"{HOME_CACHE}/home-repos.json"
 ACTIONS = ("clone", "archive", "switch")
 GIT_OPERATIONS = (
     "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",

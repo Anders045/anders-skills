@@ -1,4 +1,4 @@
-# ADS Home Repo 工作流
+# Anders Home Repo 工作流
 
 ## 加载规则和选择入口
 
@@ -6,14 +6,15 @@
 
 - 普通只读调查进入[只读查询](#只读查询)，逐仓选定目录和版本。
 - 原 Home 的业务仓克隆、归档或切分支进入[维护业务仓](#维护业务仓)。
-- 准备建任务分支，或首次修改本任务未登记的业务仓时，加载 [ads-start](../.agents/skills/ads-start/SKILL.md)。先核对目录、权限与起点，再执行获准的动作。
-- 续做使用完整任务号。用户只给出完整任务号时也进入 [ads-start](../.agents/skills/ads-start/SKILL.md) 的续做步骤。从当前 Home 查找唯一的 `.ads-home-repo/tasks/<任务号>/task.md`，核对各工作树的实际 Git 登记、基线、HEAD、状态和差异。每个任务在它的 Home 工作树打开独立的 Codex Local 会话。
+- 准备建任务分支，或首次修改本任务未登记的业务仓时，加载 [anders-start](../.agents/skills/anders-start/SKILL.md)。先核对目录、权限与起点，再执行获准的动作。
+- 对以 `anders-` 开头的任务，用户只给出完整任务号时也进入 [anders-start](../.agents/skills/anders-start/SKILL.md) 的续做步骤。从任务 Home 查找唯一的 `.anders-home-repo/tasks/<任务号>/task.md`，核对各工作树的实际 Git 登记、基线、HEAD、状态和差异。每个任务在它的 Home 工作树打开独立的 Codex Local 会话。
+- 旧命名下已开工的任务，回到原任务工作树，按那里的工作流使用原任务号和原脚本续做。保留原分支和任务记录。
 
 ## 开工
 
-文件应用、Git 初始化、clone、commit、push 和 MR/PR 分开确认。可检出的 Home 基线提交包含工作流、工程清单和项目级 `ads-start`，空清单可以开启 Home 自有任务。审批应明确原 Home、精确任务号和基线。
+文件应用、Git 初始化、clone、commit、push 和 MR/PR 分开确认。可检出的 Home 基线提交包含工作流、工程清单和项目级 `anders-start`，空清单可以开启 Home 自有任务。审批应明确原 Home、精确任务号和基线。
 
-默认 Home 任务目录为原 Home 同级的 `<home-name>-tasks/<任务号>/`，分支名为任务号。需求任务使用全小写 `ads-req-YYYYMMDD-N`。任务记录保存起点、实际分支、实际工作目录和产物链接。首次修改未登记业务仓时，按 [ads-start 的挂入步骤](../.agents/skills/ads-start/SKILL.md#首次修改业务仓) 核对实际目录、分支和起点，逐仓批准。原 Home 的清单定位原始 clone，任务清单和业务仓工作流决定本任务选用的版本。
+默认 Home 任务目录为原 Home 同级的 `<home-name>-tasks/<任务号>/`，分支名为任务号。需求任务使用全小写 `anders-req-YYYYMMDD-N`。任务记录保存起点、实际分支、实际工作目录和产物链接。首次修改未登记业务仓时，按 [anders-start 的挂入步骤](../.agents/skills/anders-start/SKILL.md#首次修改业务仓) 核对实际目录、分支和起点，逐仓批准。原 Home 的清单定位原始 clone，任务清单和业务仓工作流决定本任务选用的版本。
 
 ## 只读查询
 
@@ -22,8 +23,8 @@
 从已加载规则的 Home 根按完整工程路径逐仓选定源码：
 
 ```bash
-python3 -B .agents/skills/ads-start/scripts/ads_start.py source \
-  --task-id "<EXACT_ADS_ID>" --project "<FULL_PROJECT_PATH>"
+python3 -B .agents/skills/anders-start/scripts/anders_start.py source \
+  --task-id "<EXACT_TASK_ID>" --project "<FULL_PROJECT_PATH>"
 ```
 
 - 任务中有已核验的挂入登记时，`source` 返回 `worktree`，读取其 `root` 下的工作文件。未挂入的工程用原 Home 清单定位原始 clone，以任务清单的 `main_branch` 解析出固定提交，返回 `commit`。没有任务时，从原 Home 省去 `--task-id`。明确查询其他版本时传 `--ref`，使用本地分支、完整 Git ref 或完整的提交 SHA。
@@ -32,18 +33,18 @@ python3 -B .agents/skills/ads-start/scripts/ads_start.py source \
 
 ### 定位证据
 
-选定的绝对 Git 根已有 `.codegraph/` 时，先用 `codegraph status --json --strict "$ads_query_root"` 核对索引。只有退出码为 0、`initialized` 为 `true`、实际 `projectPath` 等于选定 Git 根、实际 `indexPath` 等于该根下的 `.codegraph`、`worktreeMismatch` 为 `null`，并且没有待同步改动、索引完整、能覆盖关键文件时，才用它查当前工作文件。核对索引目录和数据库实际都在该根内。相同 SHA 的不同未提交内容按各自工作目录核对。
+选定的绝对 Git 根已有 `.codegraph/` 时，先用 `codegraph status --json --strict "$anders_query_root"` 核对索引。只有退出码为 0、`initialized` 为 `true`、实际 `projectPath` 等于选定 Git 根、实际 `indexPath` 等于该根下的 `.codegraph`、`worktreeMismatch` 为 `null`，并且没有待同步改动、索引完整、能覆盖关键文件时，才用它查当前工作文件。核对索引目录和数据库实际都在该根内。相同 SHA 的不同未提交内容按各自工作目录核对。
 
-用 CLI 的 `codegraph explore --path "$ads_query_root" "<符号或文件>"`，或给 MCP 显式传绝对 `projectPath`。检查查询警告和关键文件覆盖，按实际源码确认关系。索引缺失、父级回退、错位、陈旧或覆盖不足时，回读选定目录。建索引或同步按用户选择，在指定业务 Git 根用 `codegraph init --local-only` 或 `codegraph sync`。
+用 CLI 的 `codegraph explore --path "$anders_query_root" "<符号或文件>"`，或给 MCP 显式传绝对 `projectPath`。检查查询警告和关键文件覆盖，按实际源码确认关系。索引缺失、父级回退、错位、陈旧或覆盖不足时，回读选定目录。建索引或同步按用户选择，在指定业务 Git 根用 `codegraph init --local-only` 或 `codegraph sync`。
 
 ```bash
 # 当前工作树
-rg --no-config -n -F -- "$ads_term" "$ads_query_root"
+rg --no-config -n -F -- "$anders_term" "$anders_query_root"
 # 固定提交。带上输出中的文件路径核对上下文和行号
-GIT_NO_LAZY_FETCH=1 git --no-pager --no-replace-objects -c core.fsmonitor=false -C "$ads_query_root" \
-  grep --no-textconv -n -F -e "$ads_term" "$ads_commit" --
-GIT_NO_LAZY_FETCH=1 git --no-pager --no-replace-objects -c core.fsmonitor=false -C "$ads_query_root" \
-  show --no-textconv "$ads_commit:$ads_file" | nl -ba
+GIT_NO_LAZY_FETCH=1 git --no-pager --no-replace-objects -c core.fsmonitor=false -C "$anders_query_root" \
+  grep --no-textconv -n -F -e "$anders_term" "$anders_commit" --
+GIT_NO_LAZY_FETCH=1 git --no-pager --no-replace-objects -c core.fsmonitor=false -C "$anders_query_root" \
+  show --no-textconv "$anders_commit:$anders_file" | nl -ba
 ```
 
 固定提交与当前检出内容一致时，已有索引可辅助定位，仍用 Git 对象复核。实际读取时核对文件归属，子模块或嵌套独立仓单独选版本。记录搜索过的路径、文件类型及忽略范围。
@@ -56,11 +57,11 @@ GIT_NO_LAZY_FETCH=1 git --no-pager --no-replace-objects -c core.fsmonitor=false 
 
 ## 提交和送测
 
-- 调用 Wayfinder、原型、implement 或 implement-spec 等外部 Skill 时，先把工作目录和 Git 步骤映射到已登记的 ADS 工作树。提前建分支、另建工作树、提交、推送和创建 MR/PR 均须对应动作获准。缺少授权时执行当前范围内的调研、规划、实现或验证步骤。
+- 调用 Wayfinder、原型、implement 或 implement-spec 等外部 Skill 时，先把工作目录和 Git 步骤映射到已登记的 Anders 工作树。提前建分支、另建工作树、提交、推送和创建 MR/PR 均须对应动作获准。缺少授权时执行当前范围内的调研、规划、实现或验证步骤。
 - 每仓提交前展示实际文件范围和提交信息，获得用户审核。提交正文关联任务号及总体意图，说明本仓改动和验证。推送、送测合并、入主合并和发起 MR/PR 分别按已确认的目标与授权执行。
-- 送测先核对业务仓的 `test_branch` 和实际引用，确认 ADS 源分支与测试、主线目标各自独立，使用 `task.md` 登记的 ADS 分支作为来源。已登记测试分支但缺本地引用时，先按许可核对远端。测试分支为 `null` 时，先确认本地验证或其他送测路径。测试通过后，从同一个 ADS 分支入主并复测。
+- 送测先核对业务仓的 `test_branch` 和实际引用，确认 Anders 源分支与测试、主线目标各自独立，使用 `task.md` 登记的 Anders 分支作为来源。已登记测试分支但缺本地引用时，先按许可核对远端。测试分支为 `null` 时，先确认本地验证或其他送测路径。测试通过后，从同一个 Anders 分支入主并复测。
 - 逐仓记录来源 SHA、目标、验证结果和阻塞。某仓受阻时保全其他仓已完成的成果。与并行需求重叠时，记录双方来源提交、重叠位置、直接与下游影响，再按确认的顺序合入和补测。
 
 ## 回收
 
-从 `ads-start resume` 核对待回收的实际目录、分支和 Git 归属。逐仓查看差异和 `git status --short --untracked-files=all --ignored`，显式检查已修改、未跟踪及忽略文件。先确认成果和任务资料的保全方式及本次可移除范围，再从各业务原始 clone 执行 `git worktree remove -- "<业务工作树路径>"`，随后处理 Home 工作树。分别核对实际目录和 `git worktree list --porcelain`，保留本次确认的分支、资料及缓存。
+从 `anders-start resume` 核对待回收的实际目录、分支和 Git 归属。逐仓查看差异和 `git status --short --untracked-files=all --ignored`，显式检查已修改、未跟踪及忽略文件。先确认成果和任务资料的保全方式及本次可移除范围，再从各业务原始 clone 执行 `git worktree remove -- "<业务工作树路径>"`，随后处理 Home 工作树。分别核对实际目录和 `git worktree list --porcelain`，保留本次确认的分支、资料及缓存。

@@ -20,6 +20,7 @@ sys.path.insert(0, str(ENGINE / "scripts"))
 
 from rulers_lib.initialization import choose_rulers_dir
 from rulers_lib.initialization_home import (
+    HOME_CACHE, HOME_MANIFEST_READER, HOME_START_SCRIPT, HOME_START_SKILL, HOME_WORKFLOW,
     active_home_worktrees, checked_home_path, home_identity, home_rules_context, validate_home_paths,
 )
 from rulers_lib.module_contracts import content_hash, identity, json_bytes, read_json
@@ -29,26 +30,21 @@ from home_manifest import EMPTY_MANIFEST, read_manifest
 from home_source_root import create_source_directories, missing_source_directories, read_registered_inventory
 
 
-WORKFLOW = "docs/ads-home-repo-workflow.md"
-START = ".agents/skills/ads-start/"
-CACHE = ".ads-home-repo/cache"
-MANIFEST_READER = START + "scripts/home_manifest.py"
 LEGACY_MANIFEST_READER = "sha256:cada8bebb2f84b76fb0719c90da76e1d425d4e24ef05fed78a1e2d7d466d77e4"
-START_SCRIPT = START + "scripts/ads_start.py"
 MAINTENANCE_TOOLS = {
     "scripts/home_repos.py": "home_repos.py",
     "scripts/home_repos_openidea.py": "home_repos_openidea.py",
 }
 TEMPLATES = {
     "README.md": "README.md",
-    WORKFLOW: "workflow.md",
-    START + "SKILL.md": "SKILL.md",
-    START_SCRIPT: "ads_start.py",
+    HOME_WORKFLOW: "workflow.md",
+    HOME_START_SKILL: "SKILL.md",
+    HOME_START_SCRIPT: Path(HOME_START_SCRIPT).name,
     **MAINTENANCE_TOOLS,
 }
-ENTRY_MARKERS = (b"<!-- ads-home-repo:begin -->", b"<!-- ads-home-repo:end -->")
-PROFILE_MARKERS = (b"<!-- ads-home-workflow:begin -->", b"<!-- ads-home-workflow:end -->")
-SOURCES_MARKERS = (b"<!-- ads-home-sources:begin -->", b"<!-- ads-home-sources:end -->")
+ENTRY_MARKERS = (b"<!-- anders-home-repo:begin -->", b"<!-- anders-home-repo:end -->")
+PROFILE_MARKERS = (b"<!-- anders-home-workflow:begin -->", b"<!-- anders-home-workflow:end -->")
+SOURCES_MARKERS = (b"<!-- anders-home-sources:begin -->", b"<!-- anders-home-sources:end -->")
 
 
 def _canonical_root(raw):
@@ -74,6 +70,49 @@ def _read(root, relative):
     return path.read_bytes()
 
 
+def _previous_home_prefix(entry, profile):
+    """Read the installed namespace from Home's two managed entry points."""
+    prefixes = {
+        prefix
+        for content, section in ((entry, b"repo"), (profile, b"workflow"))
+        for prefix in re.findall(rb"(?m)^<!-- ([a-z]+)-home-" + section + rb":(?:begin|end) -->\r?$", content)
+        if prefix == b"anders" or prefix.upper() + b" Home Repo" in content
+    }
+    if len(prefixes) > 1:
+        raise ValueError("Conflicting Home prefixes in AGENTS.md or PROJECT_PROFILE.md. Review both entries.")
+    return next(iter(prefixes - {b"anders"}), None)
+
+
+def _previous_spelling(template, prefix):
+    return template.replace(b"anders-", prefix + b"-").replace(b"Anders ", prefix.upper() + b" ")
+
+
+def _rename_default_document(current, generated, prefix):
+    if current is None:
+        return generated
+    if prefix and current.replace(b"\r\n", b"\n") == _previous_spelling(generated, prefix):
+        return generated.replace(b"\n", b"\r\n") if b"\r\n" in current else generated
+    return current
+
+
+def _rename_home_block(content, block, prefix, target):
+    """Only a complete, unedited block can be replaced in the reviewed candidate."""
+    if not prefix:
+        return content
+    block = block.rstrip(b"\n")
+    previous = _previous_spelling(block, prefix)
+    lines = previous.splitlines()
+    counts = content.count(lines[0]), content.count(lines[-1])
+    if counts == (0, 0):
+        return content
+    if counts == (1, 1):
+        for newline in (b"\n", b"\r\n"):
+            old = previous.replace(b"\n", newline)
+            if old in content:
+                return content.replace(old, block.replace(b"\n", newline), 1)
+    raise ValueError(f"Existing {target} has a customized or incomplete Home block. Review it before renaming.")
+
+
 def _with_marked_entry(current, addition, markers, *, target="AGENTS.md"):
     before, after = markers
     normalized = current.replace(b"\r\n", b"\n")
@@ -84,7 +123,7 @@ def _with_marked_entry(current, addition, markers, *, target="AGENTS.md"):
         start, end = normalized.index(before), normalized.index(after)
         if start < end and normalized[start:end + len(after)] == addition.rstrip(b"\n"):
             return current
-    raise ValueError(f"Existing {target} has conflicting ADS Home markers. Review the entry before planning.")
+    raise ValueError(f"Existing {target} has conflicting Anders Home markers. Review the entry before planning.")
 
 
 def _append(current, addition):
@@ -93,10 +132,11 @@ def _append(current, addition):
     return current + separator + addition.replace(b"\n", newline)
 
 
-def _with_workflow_pointer(profile, root, rulers_dir):
-    link = os.path.relpath(root / WORKFLOW, root / rulers_dir)
+def _with_workflow_pointer(profile, root, rulers_dir, previous_prefix=None):
+    link = os.path.relpath(root / HOME_WORKFLOW, root / rulers_dir)
     before, after = PROFILE_MARKERS
-    pointer = before + f"\n- [ADS Home Repo 工作流]({link})\n".encode("utf-8") + after + b"\n"
+    pointer = before + f"\n- [Anders Home Repo 工作流]({link})\n".encode("utf-8") + after + b"\n"
+    profile = _rename_home_block(profile, pointer, previous_prefix, f"{rulers_dir}/PROJECT_PROFILE.md")
     if before in profile or after in profile:
         normalized = profile.replace(b"\r\n", b"\n")
         if normalized.count(before) != 1 or normalized.count(after) != 1 or pointer not in normalized:
@@ -115,7 +155,7 @@ def _with_workflow_pointer(profile, root, rulers_dir):
 
 def _with_local_ignores(content, repositories):
     newline = b"\r\n" if b"\r\n" in content else b"\n"
-    for path in (*repositories, ".codegraph", CACHE):
+    for path in (*repositories, ".codegraph", HOME_CACHE):
         pattern = f"/{path}/".encode("utf-8")
         parts = path.split("/")
         equivalent = {("/".join(parts[:index]) + "/").encode("utf-8")
@@ -161,10 +201,10 @@ def _validate_existing_workflow(content):
     prose = re.sub(r"<!--.*?-->", "", content.decode("utf-8"), flags=re.DOTALL)
     command = (
         r"\bpython(?:3(?:\.\d+)?)?[ \t]+(?:-\S+[ \t]+)*"
-        r"['\"]?(?:[\w./-]*/)?ads_start\.py['\"]?[ \t]+(source|start|attach)\b"
+        r"['\"]?(?:[\w./-]*/)?anders_start\.py['\"]?[ \t]+(source|start|attach)\b"
     )
     routes = set(re.findall(command, prose))
-    skill = "../" + START + "SKILL.md"
+    skill = "../" + HOME_START_SKILL
     links = {unquote(link.strip("<>")) for link in references(prose)[1]}
     for route, section in (("start", "开工"), ("attach", "首次修改业务仓")):
         if f"{skill}#{section}" in links:
@@ -175,8 +215,8 @@ def _validate_existing_workflow(content):
     missing = [route for route in ("source", "start", "attach") if route not in routes]
     if missing:
         raise ValueError(
-            f"Existing {WORKFLOW} is missing ADS routes for {', '.join(missing)}. "
-            "Document the local ads_start.py commands or link start and attach to their ads-start steps. "
+            f"Existing {HOME_WORKFLOW} is missing Anders routes for {', '.join(missing)}. "
+            "Document the local anders_start.py commands or link start and attach to their anders-start steps. "
             "Review or relocate the existing workflow before adoption."
         )
 
@@ -184,19 +224,19 @@ def _validate_existing_workflow(content):
 def _validate_existing_payload(target, current, generated):
     if current == generated or target == "README.md":
         return
-    if target == WORKFLOW:
+    if target == HOME_WORKFLOW:
         _validate_existing_workflow(current)
         return
-    if target == START + "SKILL.md":
+    if target == HOME_START_SKILL:
         frontmatter = re.match(rb"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", current, re.DOTALL)
         compatible = bool(frontmatter and re.search(
-            rb"(?m)^name:[ \t]+(?P<quote>['\"]?)ads-start(?P=quote)[ \t]*\r?$", frontmatter.group(1),
+            rb"(?m)^name:[ \t]+(?P<quote>['\"]?)anders-start(?P=quote)[ \t]*\r?$", frontmatter.group(1),
         ) and re.search(rb"(?m)^description:[ \t]+\S", frontmatter.group(1)))
     else:
         required = _script_commands(generated)
         compatible = bool(required and required <= _script_commands(current))
     if not compatible:
-        raise ValueError(f"Existing {target} cannot serve as the ADS Home entry. Review or relocate it before adoption.")
+        raise ValueError(f"Existing {target} cannot serve as the Anders Home entry. Review or relocate it before adoption.")
 
 
 def _default_branch_block(content, assignment):
@@ -219,18 +259,18 @@ def _with_unconfirmed_base_check(current, generated):
     assignment = ast.dump(ast.parse('branch = repo["main_branch"]').body[0])
     selected = _default_branch_block(current, assignment)
     if selected is None:
-        raise ValueError(f"Cannot verify the default branch in customized {START_SCRIPT}. Review the null-branch guard.")
+        raise ValueError(f"Cannot verify the default branch in customized {HOME_START_SCRIPT}. Review the null-branch guard.")
     block, position = selected
     template, template_position = _default_branch_block(generated, assignment)
     guard = template[template_position + 1]
     if len(block) <= position + 1:
-        raise ValueError(f"No default-branch lookup follows the assignment in {START_SCRIPT}")
+        raise ValueError(f"No default-branch lookup follows the assignment in {HOME_START_SCRIPT}")
     following = block[position + 1]
     if ast.dump(following) == ast.dump(guard):
         return current
     original = block[position]
     if original.end_lineno >= following.lineno:
-        raise ValueError(f"Separate the default-branch lookup from its assignment in {START_SCRIPT} before adoption")
+        raise ValueError(f"Separate the default-branch lookup from its assignment in {HOME_START_SCRIPT} before adoption")
     lines = current.splitlines(keepends=True)
     indent = lines[original.lineno - 1][:original.col_offset]
     newline = b"\r\n" if lines[original.end_lineno - 1].endswith(b"\r\n") else b"\n"
@@ -239,7 +279,7 @@ def _with_unconfirmed_base_check(current, generated):
     try:
         ast.parse(candidate)
     except SyntaxError as error:
-        raise ValueError(f"Could not preserve the indentation in {START_SCRIPT} while adding the null-branch guard") from error
+        raise ValueError(f"Could not preserve the indentation in {HOME_START_SCRIPT} while adding the null-branch guard") from error
     return candidate
 
 
@@ -279,6 +319,9 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
     exclusions = sorted(set(clone_roots) | set(previous_roots))
     validate_home_paths(root, rulers_dir, exclusions)
 
+    entry = _read(root, "AGENTS.md") or b""
+    existing_profile = _read(root, rulers_dir + "/PROJECT_PROFILE.md")
+    previous_prefix = _previous_home_prefix(entry, existing_profile or b"")
     files = {}
     maintenance_replacements = []
     for target, template in TEMPLATES.items():
@@ -287,28 +330,31 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
         if current is not None and target not in MAINTENANCE_TOOLS:
             _validate_existing_payload(target, current, generated)
         desired = current if current is not None else generated
-        if target in MAINTENANCE_TOOLS:
+        if target == "README.md":
+            desired = _rename_default_document(current, generated, previous_prefix)
+        elif target in MAINTENANCE_TOOLS:
             desired = generated
             if current is not None and current != desired:
                 maintenance_replacements.append(target)
-        elif target == WORKFLOW:
-            desired = _with_marked_entry(desired, _template("sources-workflow.md"), SOURCES_MARKERS, target=WORKFLOW)
-        elif target == START_SCRIPT and current is not None:
+        elif target == HOME_WORKFLOW:
+            desired = _with_marked_entry(desired, _template("sources-workflow.md"), SOURCES_MARKERS, target=HOME_WORKFLOW)
+        elif target == HOME_START_SCRIPT and current is not None:
             desired = _with_unconfirmed_base_check(current, generated)
         if desired != current:
             files[target] = desired
     reader = (SKILL / "scripts/home_manifest.py").read_bytes()
-    installed_reader = _read(root, MANIFEST_READER)
+    installed_reader = _read(root, HOME_MANIFEST_READER)
     if installed_reader is None or content_hash(installed_reader) == LEGACY_MANIFEST_READER:
-        files[MANIFEST_READER] = reader
+        files[HOME_MANIFEST_READER] = reader
     elif installed_reader != reader:
         raise ValueError(
-            f"Existing {MANIFEST_READER} differs from the packaged manifest reader. Review it before adoption."
+            f"Existing {HOME_MANIFEST_READER} differs from the packaged manifest reader. Review it before adoption."
         )
     if manifest != existing_manifest:
         files["repos.yaml"] = manifest
-    entry = _read(root, "AGENTS.md") or b""
-    updated = _with_marked_entry(entry, _template("AGENTS.md"), ENTRY_MARKERS)
+    entry_block = _template("AGENTS.md")
+    updated = _rename_home_block(entry, entry_block, previous_prefix, "AGENTS.md")
+    updated = _with_marked_entry(updated, entry_block, ENTRY_MARKERS)
     if updated != entry:
         files["AGENTS.md"] = updated
     ignore = _read(root, ".gitignore") or b""
@@ -326,16 +372,16 @@ def prepare(root, name, manifest_path, explicit_rulers_dir, *, plan_source_root)
     if updated_ignore != ignore:
         files[".gitignore"] = updated_ignore
 
-    existing_profile = _read(root, rulers_dir + "/PROJECT_PROFILE.md")
-    profile = existing_profile
-    if profile is None:
-        profile = _template("PROJECT_PROFILE.md", HOME_NAME=name, RULERS_DIR=rulers_dir)
-    profile = _with_workflow_pointer(profile, root, rulers_dir)
+    default = _template("PROJECT_PROFILE.md", HOME_NAME=name, RULERS_DIR=rulers_dir)
+    default = _with_workflow_pointer(default, root, rulers_dir)
+    profile = _rename_default_document(existing_profile, default, previous_prefix)
+    if profile != default:
+        profile = _with_workflow_pointer(profile, root, rulers_dir, previous_prefix)
     include_profile = profile != existing_profile
     if include_profile:
         files["PROJECT_PROFILE.md"] = profile
 
-    prefix = ".rulers-work/ads-home/" + identity({
+    prefix = ".rulers-work/anders-home/" + identity({
         "files": {path: content_hash(data) for path, data in files.items()},
         "excluded_roots": exclusions,
     })[7:]

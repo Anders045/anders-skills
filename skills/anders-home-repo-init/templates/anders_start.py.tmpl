@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open or resume an ADS Home task, or select its read-only source."""
+"""Open or resume an Anders Home task, or select its read-only source."""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +24,9 @@ INSTALLED_HOME = Path(__file__).resolve().parents[4]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(INSTALLED_HOME / RULERS_DIR / "scripts"))
 
-from rulers_lib.initialization_home import GIT_LOCATION_VARS, home_git, home_identity, validate_home_paths
+from rulers_lib.initialization_home import (
+    GIT_LOCATION_VARS, HOME_DATA_DIR, HOME_TASK_FILES, HOME_WORKFLOW, home_git, home_identity, validate_home_paths,
+)
 from rulers_lib.module_contracts import checked_path, identity
 from rulers_lib.reconcile import select_profile_sections
 from rulers_lib.rule_loading import build_load_bundle, references
@@ -34,9 +36,8 @@ from rulers_lib.validation import build_runtime_context, inspect_project
 from home_manifest import read_manifest
 
 
-TASK_ID = re.compile(r"ads-[a-z]+(?:-[a-z]+)*-([0-9]{8})-[1-9][0-9]*")
+TASK_ID = re.compile(r"anders-[a-z]+(?:-[a-z]+)*-([0-9]{8})-[1-9][0-9]*")
 FULL_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
-WORKFLOW = "docs/ads-home-repo-workflow.md"
 REGULAR_MODES = {b"100644", b"100755"}
 BUSINESS_SCOPE_FIELDS = (
     "original_root", "worktree", "branch", "git_common_dir",
@@ -62,11 +63,11 @@ def exact_id(value):
             return value
         except ValueError:
             pass
-    raise ValueError("Use an exact lowercase ADS task ID, for example ads-req-20261128-1")
+    raise ValueError("Use an exact lowercase Anders task ID, for example anders-req-20261128-1")
 
 
 def ledger_path(task_id):
-    return Path(".ads-home-repo") / "tasks" / exact_id(task_id) / "task.md"
+    return Path(HOME_DATA_DIR) / "tasks" / exact_id(task_id) / "task.md"
 
 
 def _literal_ref_object(root, ref):
@@ -112,7 +113,7 @@ def _committed_paths(root, commit, task_dir):
         mode = metadata.split(b" ", 1)[0]
         path = os.fsdecode(path_bytes)
         key = path.casefold()
-        if key in {".ads-home-repo", ".ads-home-repo/tasks", task_name} or key.startswith(task_name + "/"):
+        if key in {HOME_DATA_DIR, f"{HOME_DATA_DIR}/tasks", task_name} or key.startswith(task_name + "/"):
             raise ValueError("Home base contains a conflicting task path: " + path)
         paths[path] = mode
     return paths
@@ -140,7 +141,7 @@ def _validate_base_rules(projection, navigation_exists=Path.is_file):
         checked_path(projection, profile["path"], required=True).read_text(encoding="utf-8"),
         scopes=set(profile["scopes"]), always_sections=profile["always_sections"],
     )
-    if posixpath.relpath(WORKFLOW, RULERS_DIR) not in references(visible_profile)[1]:
+    if posixpath.relpath(HOME_WORKFLOW, RULERS_DIR) not in references(visible_profile)[1]:
         raise ValueError("The committed Profile must point to the Home workflow in its loaded sections")
 
 
@@ -217,13 +218,7 @@ def _require_trackable_ledger(root, ledger, *options, index_file=None):
 def _base_paths(root, commit, task_dir):
     paths = _committed_paths(root, commit, task_dir)
     tracked = {path for path, mode in paths.items() if mode in REGULAR_MODES}
-    required = {
-        "AGENTS.md", "repos.yaml", WORKFLOW,
-        ".agents/skills/ads-start/SKILL.md",
-        ".agents/skills/ads-start/scripts/ads_start.py",
-        ".agents/skills/ads-start/scripts/home_manifest.py",
-        RULERS_DIR + "/scripts/validate_rulers.py",
-    }
+    required = HOME_TASK_FILES | {"AGENTS.md", "repos.yaml", RULERS_DIR + "/scripts/validate_rulers.py"}
     missing = required - tracked
     if missing:
         raise ValueError("Commit the reviewed Home files before opening a task. Missing regular files: "
@@ -244,9 +239,9 @@ def _base_paths(root, commit, task_dir):
 def _validate_task_checkout(worktree, git_dir, commit, selected, tracked, ledger):
     excludes_file, local_excludes = _task_excludes_file(worktree)
     with (
-        tempfile.TemporaryDirectory(prefix="ads-home-base-") as scratch,
+        tempfile.TemporaryDirectory(prefix="anders-home-base-") as scratch,
         tempfile.TemporaryDirectory(
-            prefix=".ads-home-checkout-", dir=worktree.parent if local_excludes is not None else scratch,
+            prefix=".anders-home-checkout-", dir=worktree.parent if local_excludes is not None else scratch,
         ) as checkout,
     ):
         projection = Path(checkout).resolve()
@@ -900,7 +895,7 @@ def _attach_proposal(task, project, args):
 
 def _attach_target(task, worktree):
     relative = worktree.relative_to(task.worktree)
-    if relative.parts[0].casefold() == ".ads-home-repo":
+    if relative.parts[0].casefold() == HOME_DATA_DIR:
         raise ValueError(f"Business worktree overlaps the Home task ledger: {worktree}")
     validate_home_paths(task.worktree, RULERS_DIR, [relative.as_posix()])
     for parent in worktree.parents:
@@ -949,7 +944,7 @@ def _registered_selection(original, record, args):
 
 @contextmanager
 def _task_lock(git_dir):
-    descriptor = os.open(git_dir / "ads-start.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    descriptor = os.open(git_dir / "anders-start.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1153,7 +1148,7 @@ def start(root, task_id, base, approved_by, evidence):
         "authorization": {"approved_by": approved_by, "evidence": evidence},
     }
     with text_path.open("x", encoding="utf-8") as stream:
-        stream.write("# ADS 任务 `" + task_id + "`\n\n```json\n")
+        stream.write("# Anders 任务 `" + task_id + "`\n\n```json\n")
         stream.write(json.dumps(record, ensure_ascii=False, indent=2))
         stream.write("\n```\n")
     return {

@@ -1,11 +1,11 @@
-<!-- ads-home-sources:begin -->
+<!-- anders-home-sources:begin -->
 ## 维护业务仓
 
 用户要按 `repos.yaml` 克隆、归档或切换原 Home 的业务仓时，从原 Home 根运行 `python3 -B scripts/home_repos.py plan`。用 `--branch main` 或 `--branch test` 选择切换目标，用可重复的 `--project` 和 `--action` 缩小范围。其他命令和参数见脚本的 `--help`。
 
 展示计划中每项操作的项目路径、Git 目标和跳过原因。用户确认具体仓和动作后，用相同范围调用 `apply --review-id <REVIEW_ID> --reviewed-by <REVIEWER> --evidence <ACTUAL_APPROVAL>`。获准克隆和切分支的仓会记入本机同步记录。计划标识不匹配时，展示重新生成的计划并取得确认。终端用户也可以直接运行脚本，在菜单中审阅和确认每类操作。
 
-缺失仓按已确认的主分支克隆。主分支待确认的仓可以登记为 `main_branch: null`。切换到测试分支使用各仓已登记的 `test_branch`。以实际执行结果核对变更，保留归档路径并报告跳过和失败。任务工作树按 [ads-start](../.agents/skills/ads-start/SKILL.md) 管理。
+缺失仓按已确认的主分支克隆。主分支待确认的仓可以登记为 `main_branch: null`。切换到测试分支使用各仓已登记的 `test_branch`。以实际执行结果核对变更，保留归档路径并报告跳过和失败。任务工作树按 [anders-start](../.agents/skills/anders-start/SKILL.md) 管理。
 
 OpenIDEA 用户可以运行 `python3 -B scripts/home_repos_openidea.py` 同步目录映射并打开项目。扩展使用 `tomlkit`，`--no-open` 仅同步映射，`--maintain` 先走同一个维护菜单。已打开 Home 时重开项目以读取新映射。
-<!-- ads-home-sources:end -->
+<!-- anders-home-sources:end -->
